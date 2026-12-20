@@ -12,6 +12,35 @@ def _entropy(p, axis=-1):
     return -(p * np.log(p)).sum(axis=axis)
 
 
+PHENOTYPIC_ABNORMALITY = "HP:0000118"
+
+
+def organ_terms(kb) -> list:
+    """The organ-system terms: direct children of 'Phenotypic abnormality' that the knowledge has."""
+    out = kb.__dict__.get("_organ_terms")
+    if out is None:
+        out = sorted(t for t, ps in kb.onto.parents.items()
+                     if PHENOTYPIC_ABNORMALITY in ps and t in kb.term_index)
+        kb.__dict__["_organ_terms"] = out
+    return out
+
+
+def explainer_units(belief, k: int) -> list:
+    """The k units (genes outside the most likely explanation) that best account for the 'yes'
+    symptoms it leaves unexplained: prior x the best chance of one leftover symptom. A second cause
+    that fits one or two leftover findings can rank too low to supply questions otherwise."""
+    hyp, _ = belief.top_hypothesis()
+    groups, left = belief.explain(hyp)
+    if not left or not hyp:
+        return []
+    taken = {belief.unit_genes[i] for i in hyp}
+    Y, _ = belief.unit_probs(left) if len(belief.units) <= 3000 else belief.probs_for(np.arange(len(belief.units)), left)
+    score = belief.unit_prior * np.asarray(Y).max(1)
+    score[[i for i, g in enumerate(belief.unit_genes) if g in taken]] = 0
+    order = [int(i) for i in np.argsort(-score)[:k] if score[i] > 0]
+    return order
+
+
 def question_pool(belief, top_units: int | None = None) -> list:
     """Symptoms worth asking about: annotated features of the current front-runners and their parents."""
     kb, onto = belief.kb, belief.kb.onto
@@ -34,8 +63,8 @@ def question_pool(belief, top_units: int | None = None) -> list:
                 pool.update(t for t in ev.organs.get(g, ()) if t in kb.term_index)
             for prof in belief.matchmaker.get(g, []):
                 pool.update(t for t in prof if onto.depth(t) >= 2 and t in kb.term_index)
-            if belief.cfg.gene_profile_weight > 0 and g not in belief.hide:
-                for d in kb.gene_diseases.get(g, []):   # the gene's known diseases (phenotypic expansion)
+            if belief.cfg.gene_profile_weight > 0:
+                for d in belief.known_rows(g):   # the gene's known diseases (phenotypic expansion)
                     pool.update(kb.direct_terms[d])
             continue
         for t in kb.direct_terms[belief.unit_rows[i]]:
@@ -43,6 +72,18 @@ def question_pool(belief, top_units: int | None = None) -> list:
             for p in onto.parents.get(t, ()):
                 if onto.depth(p) >= 2:
                     pool.add(p)
+    if belief.cfg.explainer_units > 0:
+        for i in explainer_units(belief, belief.cfg.explainer_units):
+            if belief.unit_rows[i] >= 0:
+                for t in kb.direct_terms[belief.unit_rows[i]]:
+                    pool.add(t)
+                    for p in onto.parents.get(t, ()):
+                        if onto.depth(p) >= 2:
+                            pool.add(p)
+    if belief.cfg.organ_questions:
+        # broad review-of-systems questions ("any heart problems?"): a 'yes' in an organ system the
+        # leading explanation doesn't touch is a lead to a further cause, wherever it ranks
+        pool.update(organ_terms(kb))
     out = sorted(
         t for t in pool
         if t not in belief.answers and t not in implied_yes and not (onto.ancestors(t) & no_set)
@@ -76,9 +117,10 @@ def _answer_probs(belief, terms, hyp_idx):
     return a / (a + b)
 
 
-def information_gain(belief, terms, mass: float = 0.999, max_hyps: int = 1500):
+def information_gain(belief, terms, mass: float = 0.999, max_hyps: int | None = None):
     if not terms:
         return np.array([])
+    max_hyps = max_hyps or belief.cfg.ig_max_hyps
     # only the explanations that carry 99.9% of the probability matter for choosing a question
     order = np.argsort(-belief.post)
     cut = int(np.searchsorted(np.cumsum(belief.post[order]), mass)) + 1
@@ -124,6 +166,13 @@ def prefilter(belief, terms, n):
     return [terms[i] for i in order]
 
 
+def has_unexplained(belief) -> bool:
+    """Does the most likely explanation leave a 'yes' symptom unaccounted for (no cause in it gives
+    the symptom a 5% chance)? A hint that a further cause is missing."""
+    hyp, _ = belief.top_hypothesis()
+    return bool(belief.explain(hyp)[1])
+
+
 def choose_question(belief, n_asked: int = 0):
     """Returns (term, expected information gain) or (None, 0.0) if nothing is worth asking.
 
@@ -145,6 +194,8 @@ def choose_question(belief, n_asked: int = 0):
     w, slack = belief.cfg.cost_weight, belief.cfg.cost_slack
     if belief.cfg.cost_slack_questions and n_asked >= belief.cfg.cost_slack_questions:
         slack = 0.0
+    if slack > 0 and belief.cfg.slack_unexplained and has_unexplained(belief):
+        slack = 0.0     # a symptom the leading explanation can't account for: look for another cause
     if slack > 0 and len(ig) and ig.max() > 0:
         # cheapest question that is nearly as informative as the best one (ties: more informative)
         c = np.array([cost(t, belief.kb.onto) for t in pool], float)

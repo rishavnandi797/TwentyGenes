@@ -138,12 +138,14 @@ def state(sess):
         hyp = b.hyps[int(k)]
         sets.append({"p": float(b.post[k]),
                      "units": [{"gene": b.unit_genes[i], "new": bool(b.is_new[i]),
+                                "known_gene": bool(b.known_rows(b.unit_genes[i])),
                                 "row": None if b.is_new[i] else int(b.units[i][0]),
                                 "disease": None if b.is_new[i] else kb.disease_names[b.units[i][0]]}
                                for i in hyp]})
     out["explanations"] = sets
     if sess["candidates"]:
-        out["genes"] = [{"gene": g, "p": float(p), "new": b.gene_is_new(g)} for g, p in b.ranked_genes()[:10]]
+        out["genes"] = [{"gene": g, "p": float(p), "new": b.gene_is_new(g), "known_gene": bool(b.known_rows(g))}
+                        for g, p in b.ranked_genes()[:10]]
     else:  # phenotype-only: rank diseases
         m = b.unit_marginals()
         out["genes"] = [{"gene": kb.disease_names[b.units[i][0]], "p": float(m[i]), "new": False}
@@ -154,6 +156,7 @@ def state(sess):
         out["variants"] = {g: det[g][:3] for g in shown if g in det}
     out["p_unsolved"] = b.p_unsolved()
     out["p_new"] = b.p_new_disease()
+    out["p_new_known"] = b.p_new_disease(known_gene=True)   # of which: new or atypical form, gene with known diseases
     groups, unexplained = b.explain()
     out["explained"] = [{"label": b.unit_label(i), "terms": term_list(ts)} for i, ts in groups.items() if ts]
     out["unexplained"] = term_list(unexplained)
@@ -166,12 +169,22 @@ def state(sess):
     g2, p2 = b.next_gene() if sess["candidates"] else (None, 0.0)
     out["next_gene"] = {"gene": g2, "p": p2} if g2 else None
     done, reason = False, ""
+    open_q = None
     if top_p >= cfg.stop_confidence and not sess.get("keep_going"):
-        done, reason = True, "confident"
+        if (sess.get("n_open", 0) < cfg.open_questions and not sess.get("nothing_else")
+                and sess["n_asked"] < sess["max_q"]):
+            # before stopping: "anything else?" - a finding not entered yet can reveal a further cause
+            open_q = {"n": sess.get("n_open", 0) + 1, "max": cfg.open_questions}
+        else:
+            done, reason = True, "confident"
     elif sess["n_asked"] >= sess["max_q"]:
         done, reason = True, "question limit"
+    elif (cfg.open_when_unnamed >= 0 and sess["n_asked"] >= cfg.open_when_unnamed and sess["candidates"]
+          and not out["leading"] and sess.get("n_open", 0) < cfg.open_questions and not sess.get("nothing_else")):
+        # no gene named yet: "anything else?" - a finding not entered yet can settle it (Experiment 16)
+        open_q = {"n": sess.get("n_open", 0) + 1, "max": cfg.open_questions, "why": "unnamed"}
     q, rec = None, None
-    if not done:
+    if not done and open_q is None:
         term, ig = choose_question(b, n_asked=sess["n_asked"])
         if term is None:
             done, reason = True, "no useful questions left"
@@ -187,7 +200,7 @@ def state(sess):
                    "over_limit": est is not None and est > left,
                    "horizon": table["horizon"] if table else None}
     sess["question"] = q["id"] if q else None
-    out.update(question=q, done=done, reason=reason, recommended=rec)
+    out.update(question=q, done=done, reason=reason, recommended=rec, open_question=open_q)
     if done and sess.get("sim"):
         out["truth"] = [g for g, _ in sess["sim"].true_genes]
         out["truth_diseases"] = sess["truth_diseases"]
@@ -365,10 +378,54 @@ def api_answer(body):
     return 200, state(sess)
 
 
+NOTHING_ELSE = "__nothing_else__"   # history marker for an "anything else?" answered "nothing else"
+
+
+def api_volunteer(body):
+    """Answer to the open question "anything else?": one more finding the patient has (term), "auto"
+    (example patients: one more finding from the published record), or "none" (nothing else)."""
+    sess = SESSIONS.get(body.get("sid", ""))
+    if not sess:
+        return 404, {"error": "Session expired. Start again."}
+    b, term = sess["belief"], body.get("term")
+    if term == "auto":
+        if not sess.get("sim"):
+            return 400, {"error": "From record only works for example patients."}
+        term = sess["sim"].volunteer(b.answers, b.kb) or "none"
+    if term == "none":
+        sess["nothing_else"] = True
+        sess["history"].append(NOTHING_ELSE)
+        return 200, state(sess)
+    term = S["kb"].onto.canonical(term or "")
+    if term not in b.kb.term_index:
+        return 400, {"error": "Pick a symptom from the list."}
+    b.set_answer(term, "yes")
+    b.update()
+    sess["history"].append(term)
+    sess.setdefault("open_terms", []).append(term)
+    sess["n_open"] = sess.get("n_open", 0) + 1
+    sess["n_asked"] += 1
+    sess["total_cost"] = sess.get("total_cost", 0) + 1
+    return 200, state(sess)
+
+
 def api_undo(body):
     sess = SESSIONS.get(body.get("sid", ""))
     if not sess:
         return 404, {"error": "Session expired. Start again."}
+    if sess["history"] and sess["history"][-1] == NOTHING_ELSE:
+        sess["history"].pop()
+        sess["nothing_else"] = False
+        return 200, state(sess)
+    if sess["history"] and sess["history"][-1] in sess.get("open_terms", []):
+        term = sess["history"].pop()
+        sess["open_terms"].remove(term)
+        sess["n_open"] -= 1
+        sess["n_asked"] = max(0, sess["n_asked"] - 1)
+        sess["total_cost"] = max(0, sess.get("total_cost", 0) - 1)
+        sess["belief"].answers.pop(term, None)
+        sess["belief"].update()
+        return 200, state(sess)
     if sess["history"]:
         term = sess["history"].pop()
         sess["total_cost"] = max(0, sess.get("total_cost", 0) - cost(term, S["kb"].onto))
@@ -389,7 +446,7 @@ def api_more(body):
 
 
 POST = {"/api/start": api_start, "/api/example": api_example, "/api/answer": api_answer,
-        "/api/undo": api_undo, "/api/more": api_more}
+        "/api/undo": api_undo, "/api/more": api_more, "/api/volunteer": api_volunteer}
 
 
 def _plain(o):

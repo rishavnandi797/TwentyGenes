@@ -94,8 +94,9 @@ def run_patient(task):
                     pick = mm_rng.choice(len(others), size=min(args.mm_max, len(others)), replace=False)
                     matchmaker[call.symbol] = [others[k] for k in pick]
         hide = [g for g, _ in sim.true_genes] if kind == "new" else []
+        hide_rows = sim.true_rows if kind == "expansion" else []   # only this disease entry: the gene stays known
         for step in run_case(sim, kb, cfg, strat, cands, r, args.n_initial, args.max_q,
-                             evidence=evidence, matchmaker=matchmaker, hide_genes=hide):
+                             evidence=evidence, matchmaker=matchmaker, hide_genes=hide, hide_rows=hide_rows):
             rows.append(dict(patient=n, case_id=sim.case_id, kind=kind, strategy=strat,
                              age=sim.age_years, **step))
     return rows
@@ -112,6 +113,9 @@ def main():
     ap.add_argument("--triple", type=float, default=0.0, help="fraction that are three-cause patients")
     ap.add_argument("--holdout", type=float, default=0.0,
                     help="fraction of patients whose gene's disease is HIDDEN (leave-one-gene-out new-disease test)")
+    ap.add_argument("--expansion", type=float, default=0.0,
+                    help="extra patients (fraction of --n, added after the others) whose OWN disease entry is hidden "
+                         "while their gene keeps its other known diseases (phenotypic-expansion test)")
     ap.add_argument("--split", choices=["dev", "test", "all"], default="dev")
     ap.add_argument("--sim", choices=["exam", "sparse", "closed"], default="exam",
                     help="how unrecorded features are answered (see twentygenes/simulate.py)")
@@ -166,6 +170,14 @@ def main():
             plan.append((i, "triple", distinct(3)))
         else:
             plan.append((i, "single", [cases[int(rng.integers(len(cases)))]]))
+
+    # phenotypic expansion: drawn after the others, so the first --n patients stay the same for a seed
+    expandable = [c for c in cases
+                  if len(kb.gene_diseases.get(c.genes[0][0], [])) >= 2
+                  and 0 < len({kb.disease_index[d] for d in c.diseases if d in kb.disease_index}
+                              & set(kb.gene_diseases[c.genes[0][0]])) < len(kb.gene_diseases[c.genes[0][0]])]
+    for i in range(int(round(args.n * args.expansion))):
+        plan.append((args.n + i, "expansion", [expandable[int(rng.integers(len(expandable)))]]))
 
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     workers = max(1, min(args.workers, len(plan)))

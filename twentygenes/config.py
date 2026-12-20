@@ -81,7 +81,16 @@ class Config:
     new_disease_scale: float = 2.0  # generic new-disease profile = scale x background frequency
     organ_boost: float = 3.0        # mouse/tissue evidence says this organ system is affected
     organ_miss: float = 0.7         # ...and this one isn't
-    matchmaker_pseudocount: float = 0.5  # lower = trust matched patients more (tuned on dev; was 2.0)
+    matchmaker_pseudocount: float = 0.25  # lower = trust matched patients more (was 2.0, then 0.5; 0.25 since
+                                    # 2026-12-20, Experiment 16)
+    matchmaker_beta: float = 0.8    # >0: credit per ontology step when a matched patient has only a close parent of
+                                    # the symptom, for new-disease units (0 = backoff_beta, 0.5). 0.8 since 2026-12-20
+                                    # (Experiment 16)
+    known_gene_mm_beta: float = 0.0       # >0: matchmaker_beta for the new-disease unit of a gene WITH known
+                                    # diseases (0 = matchmaker_beta). Experiment 17
+    known_gene_mm_pseudocount: float = 0.0  # >0: matchmaker_pseudocount for the same (0 = matchmaker_pseudocount)
+    new_label_margin: float = 1.0   # a gene is labelled "new disease" when that explanation has more than this x the
+                                    # probability of its known diseases (label only; Experiment 17)
     gene_profile_weight: float = 0.0  # >0: a new disease in a KNOWN gene borrows this fraction of the gene's
                                     # known diseases' symptom probabilities (phenotypic expansion)
     constraint_known: bool = False  # also weight KNOWN-disease units by gene constraint (gnomAD LOEUF), as
@@ -99,6 +108,22 @@ class Config:
                                     # (0 = most informative). 0.4: same top-1 at 15 questions, 56% less effort
                                     # (172 leak-free dev patients, 2026-12-13)
     cost_slack_questions: int = 0   # >0: use cost_slack only for the first N questions, then the most informative
+    explainer_units: int = 0        # >0: the question pool also gets the symptoms of this many units that best
+                                    # explain the 'yes' symptoms the most likely explanation leaves over (Exp. 14)
+    ig_max_hyps: int = 1500         # explanations (most likely first, up to 99.9% of the probability) a
+                                    # question's information gain is computed over
+    open_questions: int = 4         # up to this many open questions ("anything else?"), each revealing one more
+                                    # recorded symptom, asked when confidence reaches stop_confidence. Default since
+                                    # 2026-12-19 (Experiment 14: two-/three-cause exact set +8.3 on fresh patients,
+                                    # single cause +0.7, published-patient benchmark +0.0). 0 = off
+    open_when_unnamed: int = 5      # >=0: also ask the open questions while no gene is named (none at 50%+)
+                                    # after this many questions, not only once confident. Default since 2026-12-20
+                                    # (Experiment 16, with matchmaker_beta 0.8 and matchmaker_pseudocount 0.25:
+                                    # single-cause + hidden-gene exact set +10.5 on fresh patients); -1 = off
+    organ_questions: bool = False    # True: the organ-system terms (children of 'Phenotypic abnormality') are
+                                    # always in the question pool, as review-of-systems questions (Experiment 13)
+    slack_unexplained: bool = False  # True: drop cost_slack (ask the most informative question) while the most
+                                    # likely explanation leaves a 'yes' symptom unexplained (Experiment 11)
     history_parts: str = "both"     # "both", "onset" (age symptoms began) or "terms" (past features)
     onset_mismatch: float = 0.2    # medical history: weight of a disease whose typical onset doesn't fit
     cost_weight: float = 0.0       # >0: prefer cheap questions (info / cost**w; costs in twentygenes/costs.py)
@@ -122,5 +147,7 @@ class Config:
                                     # counts for relatively more. Answered questions keep full weight
     temper_asked: bool = False      # True: answered questions are tempered by pheno_temperature too (Experiment 9;
                                     # tempering only recorded symptoms failed the published-patient benchmark)
+    second_name_line: float = 0.0   # 0 < x < 0.5: also name a gene with P(involved) >= x when the genes at 50%+
+                                    # leave a 'yes' symptom unexplained and it explains one (Experiment 12)
     stop_confidence: float = 0.9
     max_questions: int = 10

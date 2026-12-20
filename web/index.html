@@ -15,7 +15,7 @@
          background: var(--bg); color: var(--ink); }
   header { display: flex; align-items: baseline; gap: 14px; padding: 18px 28px; background: var(--card);
            border-bottom: 1px solid var(--line); }
-  header h1 { margin: 0; font-size: 20px; letter-spacing: -.01em; }
+  header h1 { margin: 0; font-size: 20px; letter-spacing: -.01em; white-space: nowrap; }
   header h1 span { color: var(--accent); }
   header p { margin: 0; color: var(--mute); font-size: 13px; }
   header .reset { margin-left: auto; }
@@ -131,7 +131,7 @@
 </head>
 <body>
 <header>
-  <h1>Next<span>Clue</span></h1>
+  <h1>Twenty<span>Genes</span></h1>
   <p>Asks the most informative next question to narrow a rare-disease diagnosis</p>
   <button class="reset link hidden" id="resetBtn">New patient</button>
 </header>
@@ -221,6 +221,22 @@
             <button class="link" id="undoBtn">Undo last answer</button>
           </div>
         </div>
+        <div class="card qcard hidden" id="openCard">
+          <div class="qnum" id="openNum"></div>
+          <div class="qtext">Anything else? Does the patient have any other finding not entered yet?</div>
+          <div class="qsub" id="openSub"></div>
+          <div class="search" style="margin-top:12px">
+            <input id="openInput" placeholder="type a finding, e.g. hearing loss" autocomplete="off">
+            <div class="suggest" id="openSuggest"></div>
+          </div>
+          <div class="answers">
+            <button class="n" id="nothingBtn">Nothing else</button>
+            <button class="auto hidden" id="openAutoBtn" title="One more finding from the published record, if it has any left">From record</button>
+          </div>
+          <div class="small-actions">
+            <button class="link" id="openUndoBtn">Undo last answer</button>
+          </div>
+        </div>
         <div class="card hidden" id="doneCard"></div>
         <div class="card">
           <h2>What we know</h2>
@@ -233,7 +249,7 @@
           <h2>Most likely explanations</h2>
           <div class="stats">
             <div class="stat"><span>Not among candidates</span><strong id="pUnsolved">–</strong></div>
-            <div class="stat"><span>New, undescribed disease</span><strong id="pNew">–</strong></div>
+            <div class="stat"><span>New or atypical disease</span><strong id="pNew">–</strong></div>
             <div class="stat"><span>Next most likely gene</span><strong id="pMore">–</strong></div>
           </div>
           <div id="hyps"></div>
@@ -276,7 +292,7 @@ const esc = s => String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":
 
 // ---------------------------------------------------------------- symptom search
 // one search box + chip list; used for current symptoms and for past medical history
-function makeSearch(inputId, suggestId, chipsId, list) {
+function makeSearch(inputId, suggestId, chipsId, list, onPick) {
   let sugg = [], sel = -1, timer = null;
   const input = $(inputId), box = $(suggestId);
   const hide = () => { box.style.display = "none"; };
@@ -286,6 +302,7 @@ function makeSearch(inputId, suggestId, chipsId, list) {
     $(chipsId).querySelectorAll("button").forEach(b => b.onclick = () => { list.splice(+b.dataset.i, 1); drawChips(); });
   };
   const add = t => {
+    if (onPick) { input.value = ""; hide(); return onPick(t); }   // pick and submit at once
     if (!list.some(x => x.id === t.id)) list.push(t);
     input.value = ""; hide(); drawChips(); input.focus();
   };
@@ -317,6 +334,7 @@ function makeSearch(inputId, suggestId, chipsId, list) {
 const pastTerms = [];
 makeSearch("termInput", "termSuggest", "termChips", terms);
 makeSearch("histInput", "histSuggest", "histChips", pastTerms);
+makeSearch("openInput", "openSuggest", null, null, t => volunteer(t.id));
 
 // ---------------------------------------------------------------- start
 function setBusy(on, where, text) {
@@ -379,6 +397,16 @@ async function answer(a) {
   setBusy(false);
 }
 $("undoBtn").onclick = async () => { setBusy(true); try { draw(await api("/api/undo", {sid: S.sid})); } catch (e) { showError("msgs", e); } setBusy(false); };
+async function volunteer(term) {
+  if (busy || !S?.open_question) return;
+  setBusy(true, "openSub", term === "none" ? "Updating…" : "Adding the finding…");
+  try { draw(await api("/api/volunteer", {sid: S.sid, term})); }
+  catch (e) { showError("msgs", e); }
+  setBusy(false);
+}
+$("nothingBtn").onclick = () => volunteer("none");
+$("openAutoBtn").onclick = () => volunteer("auto");
+$("openUndoBtn").onclick = () => $("undoBtn").onclick();
 async function more() { setBusy(true); try { draw(await api("/api/more", {sid: S.sid})); } catch (e) { showError("msgs", e); } setBusy(false); }
 
 // ---------------------------------------------------------------- drawing
@@ -390,7 +418,13 @@ function draw(st) {
     if (st.example_note) notes += `<div class="banner warn"><b>Example patient</b>${esc(st.example_note)} Use “From record” to answer from what the clinicians reported. When the record doesn't say, it answers from other published patients with the same disease, or “Don't know”.</div>`;
     st.warnings.forEach(w => notes += `<div class="banner warn">${esc(w)}</div>`);
   }
-  $("msgs").innerHTML = notes + (st.p_new >= 0.2 ? `<div class="banner new"><b>${pct(st.p_new)} chance this involves a disease not yet described</b>Consider matchmaking (e.g. GeneMatcher) and research reanalysis of the leading gene.</div>` : "");
+  // most of it in genes that already have known diseases: a new disease of that gene and an atypical form of
+  // a listed one look alike to the model (Experiment 17), so say both
+  const atypical = st.p_new_known > st.p_new / 2;
+  $("msgs").innerHTML = notes + (st.p_new >= 0.2 ? `<div class="banner new"><b>${pct(st.p_new)} chance this involves ` +
+    (atypical ? `a new or atypical form of a disease of a known gene` : `a disease not yet described`) + `</b>` +
+    (atypical ? `The symptoms go beyond the leading gene's listed diseases. That can be a disease of the gene not described yet, or a broader form of a listed one: this tool can't tell them apart. Recent reports on the gene and matchmaking (e.g. GeneMatcher) can.`
+              : `Consider matchmaking (e.g. GeneMatcher) and research reanalysis of the leading gene.`) + `</div>` : "");
 
   // question / done
   const q = st.question;
@@ -402,6 +436,18 @@ function draw(st) {
     $("qsub").innerHTML = (q.cost_label ? `<b>${esc(q.cost_label)}</b> · ` : "") +
       (q.parents.length ? `A kind of: ${esc(q.parents.join(", "))} · ` : "") +
       `${q.id} · keys Y / N / U` + (st.total_cost ? ` · effort so far: ${st.total_cost}` : "");
+  }
+  const oq = st.open_question;
+  $("openCard").classList.toggle("hidden", !oq);
+  $("openAutoBtn").classList.toggle("hidden", !st.example);
+  if (oq) {
+    $("openNum").textContent = `Question ${st.n_asked + 1} · open question ${oq.n} of ${oq.max}`;
+    $("openSub").innerHTML = (oq.why === "unnamed"
+      ? `No gene has reached 50% yet. A finding not entered yet can settle it: on simulated patients whose gene ` +
+        `causes a disease not described yet, asking this (with matched patients weighed more) raised the share solved from 36% to 57%. `
+      : `Confidence is ${pct(st.confidence)}, enough to stop. Before stopping, one more finding ` +
+        `can reveal a second condition: on simulated patients with two diseases, asking this raised the share with both genes named correctly from 24% to 39%. `) +
+      `Pick a finding from the list to add it, or choose “Nothing else”.` + (st.total_cost ? ` · effort so far: ${st.total_cost}` : "");
   }
   const r = st.recommended;
   $("recBox").classList.toggle("hidden", !r);
@@ -425,7 +471,7 @@ function draw(st) {
                     "no useful questions left": "No more useful questions."}[st.reason] || st.reason;
     const gname = gs.genes.length ? gs.genes.map(esc).join(" + ") : "Unsolved (none of the candidates)";
     let h = `<h2>Result</h2><p style="margin:0 0 6px"><b>${reason}</b> Most likely cause${gs.genes.length > 1 ? "s" : ""}: <b>${gname}</b> (${pct(gs.p)}).` +
-      `${top.units.length ? ` Best-fitting disease${top.units.length > 1 ? "s" : ""}: ${top.units.map(u => u.new ? esc(u.gene) + " (possible new disease)" : esc(u.disease)).join("; ")} (${pct(top.p)}).` : ""}</p>`;
+      `${top.units.length ? ` Best-fitting disease${top.units.length > 1 ? "s" : ""}: ${top.units.map(u => u.new ? esc(u.gene) + ` (${newWords(u)})` : esc(u.disease)).join("; ")} (${pct(top.p)}).` : ""}</p>`;
     if (st.mode === "genes" && gs.genes.length)
       h += `<p class="hint" style="margin:4px 0 0">${st.next_gene ? `Next most likely gene: ${esc(st.next_gene.gene)} (${pct(st.next_gene.p)}). ` : ""}` +
            `On simulated benchmark patients, genes named at 90% confidence were right 99% of the time. ` +
@@ -456,16 +502,16 @@ function draw(st) {
   $("hyps").innerHTML = st.explanations.map(h => {
     const none = !h.units.length, isNew = h.units.some(u => u.new);
     const detail = none ? "None of the candidate genes explains the symptoms"
-      : h.units.map(u => (u.new ? `${esc(u.gene)}: possible new disease`
+      : h.units.map(u => (u.new ? `${esc(u.gene)}: ${newWords(u)}`
           : `${esc(u.gene)}: <button class="link dz" data-row="${u.row}" data-gene="${esc(u.gene)}">${esc(u.disease)}</button>`)
           + variantLines(st.variants?.[u.gene])).join("<br>");
-    return `<div class="hyp"><div class="hyp-top"><span class="hyp-name">${hypName(h)}${h.units.length > 1 ? `<span class="tag two">${h.units.length === 2 ? "two" : "three"} causes</span>` : ""}${isNew ? '<span class="tag">new</span>' : ""}</span>
+    return `<div class="hyp"><div class="hyp-top"><span class="hyp-name">${hypName(h)}${h.units.length > 1 ? `<span class="tag two">${h.units.length === 2 ? "two" : "three"} causes</span>` : ""}${isNew ? `<span class="tag">${h.units.some(u => u.new && !u.known_gene) ? "new" : "new or atypical"}</span>` : ""}</span>
       <span class="hyp-p">${pct(h.p)}</span></div><div class="hyp-d">${detail}</div>
       <div class="bar ${none ? "none" : isNew ? "new" : ""}"><i style="width:${(h.p * 100).toFixed(1)}%"></i></div></div>`;
   }).join("");
 
   $("rankTitle").textContent = st.mode === "genes" ? "Genes (chance each is involved)" : "Diseases";
-  $("rank").innerHTML = st.genes.map(g => `<tr><td>${esc(g.gene)}${g.new ? '<span class="tag">new?</span>' : ""}</td><td>${pct(g.p)}</td></tr>`).join("");
+  $("rank").innerHTML = st.genes.map(g => `<tr><td>${esc(g.gene)}${g.new ? `<span class="tag">${g.known_gene ? "new or atypical?" : "new?"}</span>` : ""}</td><td>${pct(g.p)}</td></tr>`).join("");
 
   $("explain").innerHTML = st.explained.map(e => `<div class="exp"><b>${esc(e.label)}</b><div class="chips">${
       e.terms.map(t => `<span class="chip">${esc(t.name)}</span>`).join("")}</div></div>`).join("") +
@@ -536,6 +582,9 @@ function variantLines(vs) {
       `<div class="evs">${ev}</div><div class="hint">${esc(v.chrom)}:${v.pos} ${esc(v.ref)}&gt;${esc(v.alt)} (GRCh38)</div></div>`;
   }).join("");
 }
+
+// a gene with known diseases: "new disease" can't be told from a broader form of a listed one (Experiment 17)
+const newWords = u => u.known_gene ? "possible new or atypical form of a known disease" : "possible new disease";
 
 function hypName(h) {
   if (!h || !h.units.length) return "Unsolved";

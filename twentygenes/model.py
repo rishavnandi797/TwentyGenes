@@ -29,7 +29,6 @@ def answer_prob_no(p_present, cfg):
     """P(answer 'no'). Never near zero: a missed or unexamined feature is common."""
     return p_present * cfg.answer_false_negative + (1 - p_present) * (1 - cfg.answer_false_positive)
 
-
 def noise(cfg, asked):
     """(false positive, false negative) rate for a recorded symptom (asked=False) or an answered
     question (asked=True). asked may be a boolean array; returns arrays then."""
@@ -59,8 +58,37 @@ def onset_fit(kb, rows, onset_age, cfg):
 class Belief:
     def __init__(self, kb, cfg: Config, candidates=None, age_years=None, sex=None, allow_pairs=True,
                  evidence=None, matchmaker=None, hide_genes=(), allow_new=True, onset_age=None, demo=None,
-                 vclass_fit=None):
-        """
+                 vclass_fit=None, hide_rows=()):
+        """Initialize a Belief instance.
+
+        Parameters
+        ----------
+        kb : KnowledgeBase
+            The knowledge base containing gene-disease associations and HPO terms.
+        cfg : Config
+            Configuration object containing model parameters.
+        candidates : list, optional
+            List of candidate genes for the patient.
+        age_years : float, optional
+            Age of the patient in years.
+        sex : str, optional
+            Sex of the patient ("male" or "female").
+        allow_pairs : bool, optional
+            Whether to allow pairs of genes in the analysis.
+        evidence : GeneEvidence, optional
+            Evidence for gene involvement (constraint, mouse, tissue).
+        matchmaker : dict, optional
+            Mapping from gene to set of HPO terms of another patient with a variant in that gene.
+        hide_genes : tuple, optional
+            Genes to treat as undiscovered (leave-one-gene-out test).
+        allow_new : bool, optional
+            Whether to include "new disease in this gene" hypotheses.
+        onset_age : float, optional
+            Age (years) when the first symptoms began.
+        demo : callable, optional
+            Function to compute weight per disease from sex / age / vital status.
+        vclass_fit : VariantFit, optional
+            Variant type evidence.
         evidence   : GeneEvidence (constraint, mouse, tissue); optional
         matchmaker : {gene: [set of HPO terms of another patient with a variant in that gene]}
         hide_genes : treat these genes' known diseases as undiscovered (leave-one-gene-out test)
@@ -78,6 +106,7 @@ class Belief:
         self.evidence = evidence
         self.matchmaker = matchmaker or {}
         self.hide = set(hide_genes)
+        self.hide_rows = set(hide_rows)   # single disease entries hidden (phenotypic-expansion test)
         self.allow_new = allow_new and candidates is not None
         self.answers: dict = {}           # term -> "yes" | "no" | "unknown"
         self.asked: set = set()           # terms answered as questions (vs recorded)
@@ -91,21 +120,26 @@ class Belief:
         self.update()
 
     # ------------------------------------------------------------------ setup
+    def known_rows(self, g):
+        """The gene's known disease entries the model may use (none if the gene is hidden)."""
+        if g in self.hide:
+            return []
+        return [d for d in self.kb.gene_diseases.get(g, []) if d not in self.hide_rows]
+
     def _build_units(self, candidates):
         kb, cfg, ev = self.kb, self.cfg, self.evidence
         units, known_w, new_w = [], [], []
         if candidates is None:  # phenotype-only baseline: every gene-linked disease, flat prior
-            for g, ds in kb.gene_diseases.items():
-                if g in self.hide:
-                    continue
+            for g in kb.gene_diseases:
+                ds = self.known_rows(g)
                 for d in ds:
                     units.append((d, g))
                     known_w.append(1.0 / len(ds))
         else:
             vbg = self.vclass_fit.backgrounds(candidates) if self.vclass_fit is not None else {}
             for call in candidates:
-                score = max(call.score, 1e-3)
-                ds = [] if call.symbol in self.hide else kb.gene_diseases.get(call.symbol, [])
+                score = max(call.score, 1e-3)   
+                ds = self.known_rows(call.symbol)
                 for d in ds:
                     fits = inheritance_fits(kb.inheritance[d], call.zygosity, self.sex)
                     units.append((d, call.symbol))
@@ -117,7 +151,7 @@ class Belief:
                     known_w.append(w)
             if self.allow_new:
                 for call in candidates:
-                    known = call.symbol in kb.gene_diseases and call.symbol not in self.hide
+                    known = bool(self.known_rows(call.symbol))
                     w = max(call.score, 1e-3) * (cfg.expansion_factor if known else 1.0)
                     if ev is not None:
                         w *= ev.constraint_factor(call.symbol, call.zygosity)
@@ -263,15 +297,19 @@ class Belief:
             # phenotypic expansion: a new disease in a known gene often shares symptoms with the
             # gene's known diseases, so borrow part of their (best) symptom probabilities
             for r, g in enumerate(genes):
-                rows = [] if g in self.hide else self.kb.gene_diseases.get(g, [])
+                rows = self.known_rows(g)
                 if rows:
                     py, _ = self.kb.prob_matrices(rows, list(terms), self.age, cfg)
                     out[r] = np.maximum(out[r], cfg.gene_profile_weight * py.max(0))
-        k = cfg.matchmaker_pseudocount
-        beta = cfg.backoff_beta
+        k_all = cfg.matchmaker_pseudocount
+        beta_all = cfg.matchmaker_beta if cfg.matchmaker_beta > 0 else cfg.backoff_beta
         for r, g in enumerate(genes):
             profiles = self.matchmaker.get(g)
             if profiles:  # other patients with a variant in this gene
+                k, beta = k_all, beta_all
+                if self.known_rows(g):   # a gene with known diseases: its matched patients mostly have one of them
+                    k = cfg.known_gene_mm_pseudocount or k
+                    beta = cfg.known_gene_mm_beta or beta
                 n = len(profiles)
                 frac = np.zeros(len(terms))
                 for j, t in enumerate(terms):
@@ -573,21 +611,39 @@ class Belief:
     def p_unsolved(self) -> float:
         return float(self.post[0])
 
-    def p_new_disease(self) -> float:
-        """Probability that an undescribed disease is involved."""
-        is_new = np.append(self.is_new, False)   # index -1 -> False
+    def p_new_disease(self, known_gene=None) -> float:
+        """Probability that an undescribed disease is involved. known_gene=True: only in genes that have
+        known diseases (a new or atypical form); False: only in genes with none."""
+        is_new = self.is_new
+        if known_gene is not None:
+            kg = np.array([bool(self.known_rows(g)) for g in self.unit_genes], dtype=bool)
+            is_new = is_new & (kg if known_gene else ~kg)
+        is_new = np.append(is_new, False)   # index -1 -> False
         return float(self.post[is_new[self.h_first] | is_new[self.h_second] | is_new[self.h_third]].sum())
 
-    def gene_is_new(self, gene) -> bool:
-        """Is most of this gene's probability on the 'new disease' explanation?"""
+    def new_known_ratio(self, gene) -> float:
+        """P(the gene's 'new disease' explanation) / P(its known diseases); inf when it has no known one."""
         m = self.unit_marginals()
         known = sum(m[i] for i, g in enumerate(self.unit_genes) if g == gene and not self.is_new[i])
         new = sum(m[i] for i, g in enumerate(self.unit_genes) if g == gene and self.is_new[i])
-        return new > known
+        return new / known if known > 0 else float("inf")
+
+    def gene_is_new(self, gene) -> bool:
+        """Is this gene's probability mostly on the 'new disease' explanation (new > new_label_margin x known)?"""
+        m = self.unit_marginals()
+        known = sum(m[i] for i, g in enumerate(self.unit_genes) if g == gene and not self.is_new[i])
+        new = sum(m[i] for i, g in enumerate(self.unit_genes) if g == gene and self.is_new[i])
+        return new > self.cfg.new_label_margin * known
 
     def unit_label(self, i) -> str:
         d, g = self.units[i]
-        return f"{g} - possible NEW disease" if d < 0 else f"{g} - {self.kb.disease_names[d]}"
+        return f"{g} - {self.new_label(g)}" if d < 0 else f"{g} - {self.kb.disease_names[d]}"
+
+    def new_label(self, gene) -> str:
+        """Wording for a gene's 'new disease' explanation. For a gene with known diseases the model can't
+        tell an unlisted disease from a listed one whose patients show more than its annotation
+        (Experiment 17), so it says both."""
+        return "possible new or atypical form of a known disease" if self.known_rows(gene) else "possible new disease"
 
     def top_hypothesis(self):
         i = int(np.argmax(self.post))
@@ -606,8 +662,41 @@ class Belief:
         return self._sets
 
     def leading_genes(self):
-        """Genes more likely than not to be a cause (each P(involved) >= 0.5), best first."""
-        return tuple(g for g, p in self.ranked_genes() if p >= 0.5)
+        """Genes named as causes, best first: each P(involved) >= 0.5, plus (cfg.second_name_line)
+        further genes that explain symptoms the named ones leave unexplained."""
+        return self.named_genes()
+
+    def named_genes(self, line=None):
+        """Genes with P(involved) >= 0.5, best first. With 0 < line < 0.5 (default
+        cfg.second_name_line) and at least one gene named, a further gene with P >= line is named too
+        if the named genes leave a 'yes' symptom unexplained (under a 5% chance from each) and this
+        gene's most likely disease gives one of those symptoms at least that chance. Repeats, best
+        gene first, so a third cause can be named the same way."""
+        line = self.cfg.second_name_line if line is None else line
+        ranked = self.ranked_genes()
+        named = [g for g, p in ranked if p >= 0.5]
+        yes = [t for t, a in self.answers.items() if a == "yes"]
+        if not named or not yes or not (0 < line < 0.5):
+            return tuple(named)
+        extra = [g for g, p in ranked if line <= p < 0.5]
+        if not extra:
+            return tuple(named)
+        marg = self.unit_marginals()
+        best = {}
+        for i, g in enumerate(self.unit_genes):
+            if g not in best or marg[i] > marg[best[g]]:
+                best[g] = i
+        genes = named + extra
+        Y, _ = self.probs_for([best[g] for g in genes], yes)
+        row = {g: Y[k] >= 0.05 for k, g in enumerate(genes)}
+        cover = np.any([row[g] for g in named], axis=0)
+        for g in extra:
+            if cover.all():
+                break
+            if (row[g] & ~cover).any():
+                named.append(g)
+                cover |= row[g]
+        return tuple(named)
 
     def next_gene(self):
         """(gene, P(involved)) of the most likely gene that is NOT among the leading genes.
@@ -626,8 +715,9 @@ class Belief:
         specific rival gene does.
         """
         ranked = self.ranked_genes()
-        lead = [p for _, p in ranked if p >= 0.5]
-        rival = next((p for _, p in ranked if p < 0.5), 0.0)
+        named = set(self.leading_genes())
+        lead = [p for g, p in ranked if g in named]
+        rival = next((p for g, p in ranked if g not in named), 0.0)
         core = min(lead) if lead else self.p_unsolved()
         return float(min(core, 1 - rival))
 

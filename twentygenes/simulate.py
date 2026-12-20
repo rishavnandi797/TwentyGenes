@@ -105,6 +105,16 @@ class SimPatient:
             return "no" if r < self.miss_rate + self.flip_rate else "yes"
         return "yes" if r < self.flip_rate else "no"
 
+    def volunteer(self, answers: dict, kb):
+        """An open question ("anything else?"): one recorded symptom, at random, that the answers so
+        far don't already cover (neither asked nor implied by a 'yes'). None if there is none."""
+        yes = [t for t, a in answers.items() if a == "yes"]
+        known = self.onto.implied(yes) | set(answers)
+        left = sorted(t for t in self.present if t in kb.term_index and t not in known)
+        if not left:
+            return None
+        return left[int(self.rng.integers(len(left)))]
+
     def history_terms(self, kb) -> list:
         """Past medical history: recorded features that began at least half a year before this
         visit (the record gives their onset). Known from the chart, so they cost nothing to ask."""

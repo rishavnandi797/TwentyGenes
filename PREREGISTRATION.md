@@ -292,6 +292,313 @@ Candidates: `breadth_weight` 0.25 / 0.5 / 1.0; `yes_lr_cap` 1.5 / 2.5; recorded 
 - **Adoption:** the candidate becomes the default only if C2, G1, G2 and G3 all pass.
 - **Secondary:** exact set by number of causes, all true genes in the top 5, false second cause, and the hidden-gene patients.
 
+## Experiment 11 (added 2026-12-18, before any run): more two- and three-cause diagnoses without hurting single-cause patients
+**Why.** In the existing seed-5 and seed-6 runs under current defaults, a wrong gene is almost never named. Two- and three-cause misses are under-naming: a true gene stays below 50% or never surfaces (dual misses on seed 5: 24 of 48 have every true gene in the top 5). Naming the most likely gene set instead of the genes at 50% or more changes the two-cause exact set only 31 → 33 of 75 (seed 6). So the target is gathering evidence for the extra cause during the questions, not the naming rule.
+
+**Candidates** (each with all other settings at defaults; dev only, 15 questions):
+- **M1** `slack_unexplained` on (new option): the cheap picker (`cost_slack` 0.4) is replaced by the most informative question only while the most likely explanation leaves a "yes" symptom unexplained.
+- **M2** `ig_target` "genes": a question's value is its information about the gene set, so telling apart subtypes of the leading gene counts for nothing.
+- **M3** M1 + M2.
+- **M4** prior: `p_two_causes` 0.15 and `p_three_causes` 0.08.
+
+**Reference:** current defaults.
+
+**Steps:**
+- **S1, screen:** the multi-cause benchmark on seed 5 (300 dev patients: 150 one cause, 75 two, 45 three, 30 hidden gene); the reference is the existing `results/final/x9_multi_old.csv`. A candidate is eligible if, on single-cause patients, the exact set falls by at most 2.0 points and false second causes rise by at most 2.0 points (point values). The eligible candidate with the largest two + three cause exact-set gain advances, if that gain is at least +5.0; on a tie, the lower mean effort. Otherwise the experiment stops.
+- **C, confirm on fresh patients:** the same design on seed 7, not used before. Candidate vs defaults, paired. Passes if the two + three cause exact-set gain has a 95% interval above 0.
+- **Guard G1:** on seed 7, single-cause exact set: interval upper bound above 0 and point change at least −2.0.
+- **Guard G1b:** on seed 7, false second causes in single-cause patients are not significantly more frequent (interval lower bound at or below 0).
+- **Guard G2:** the leak-free published-patient benchmark as in Experiment 10 (145 patients, seed 21, 15 questions). Passes if top-1 at 15 questions has an interval with its upper bound above 0 and a point change of at least −2.0.
+- **Guard G3, effort:** on seed 7, mean question effort at most 1.5× the defaults'.
+- **Adoption:** the candidate becomes the default only if C, G1, G1b, G2 and G3 all pass.
+- **Secondary:** exact set by number of causes, all true genes in the top 5, most likely gene set exact, hidden-gene patients.
+
+## Experiment 12 (added 2026-12-18, before any run): a lower naming line for a cause that explains leftover symptoms
+**Why.** Experiment 11 found that two- and three-cause misses are under-naming: the extra gene often ranks high but stays below the 50% naming line. A new option `second_name_line` x names a further gene with P(involved) ≥ x. It applies only when at least one gene is already at 50% or more, the named genes leave a "yes" symptom unexplained (under a 5% chance from each), and this gene's most likely disease gives one of those leftover symptoms at least a 5% chance. It repeats, best gene first. The model and the questions are unchanged; only which genes are named (and the confidence of that set) changes.
+
+**Candidates:** x = 0.4, 0.3, 0.2. **Reference:** current defaults (x off). Dev only, 15 questions. The benchmark logs the named set under all three lines in one run (`set_genes_l40` / `_l30` / `_l20`), scored with `scripts/multi_score.py --line NN`.
+
+**Steps:**
+- **S1, screen:** seed 5 (300 dev patients: 150 one cause, 75 two, 45 three, 30 hidden gene), one defaults run that logs all lines. A line is eligible if, on single-cause patients, the exact set falls by at most 2.0 points and false second causes rise by at most 2.0 points (point values). The eligible line with the largest two + three causes exact-set gain advances, if that gain is at least +5.0; on a tie, the higher line. Otherwise the experiment stops.
+- **C, confirm on fresh patients:** the same design on seed 8, not used before. Passes if the two + three causes exact-set gain has a 95% interval above 0.
+- **Guard G1:** on seed 8, single-cause exact set: interval upper bound above 0 and point change at least −2.0.
+- **Guard G1b:** on seed 8, false second causes in single-cause patients: interval lower bound at or below 0 and point change at most +2.0.
+- **Guard G2:** the leak-free published-patient benchmark (145 patients, seed 21, 15 questions, as in Experiment 11). These are single-cause patients and the ranking doesn't change, so the measure is the exact named set at 15 questions: interval upper bound above 0 and point change at least −2.0.
+- **Adoption:** the line becomes the default only if C, G1, G1b and G2 all pass.
+- **Secondary:** exact set by number of causes, hidden-gene patients, and precision of confident calls (confidence ≥ 0.5) on the published-patient benchmark.
+
+## Experiment 13 (added 2026-12-18, before any run): organ-system (review-of-systems) questions
+**Why.** Experiment 12's follow-up found that in 56 of 120 multi-cause patients the named gene explains every symptom found, because the second disease's features never come up. The question pool holds only the leading explanations' symptoms. Broad organ-system questions ("any heart problems?", the children of "Phenotypic abnormality") can reveal an organ system the leading explanation doesn't touch, wherever the second cause ranks. A new option `organ_questions` always adds them to the pool. The information-gain picker (and `cost_slack`) still decide whether to ask them. Most cost 1. A smoke run on 20 throwaway patients (seed 99, never used for a decision) showed they are asked about 1.5 times in 15 questions. Its numbers are not used.
+
+**Candidates** (others at defaults; dev only, 15 questions):
+- **O1** `organ_questions` on.
+- **O2** O1 + `slack_unexplained`: after an organ "yes" that the leading explanation can't account for, the most informative follow-up questions are asked.
+- **O3** O2 + `ig_target` "genes" (Experiment 11's M3 plus organ questions).
+
+**Reference:** current defaults.
+
+**Steps:** as in Experiment 11.
+- **S1, screen:** seed 5 (300 dev patients), reference `x12_s5_default.csv`. A candidate is eligible if single-cause exact set falls by at most 2.0 and false second causes rise by at most 2.0 (points). The eligible one with the largest two + three causes exact-set gain advances, if that gain is at least +5.0; on a tie, the lower mean effort. Otherwise stop.
+- **C, confirm:** seed 8, not used before. Two + three causes exact-set gain with a 95% interval above 0.
+- **G1:** seed 8 single-cause exact set: interval upper bound above 0 and point at least −2.0.
+- **G1b:** seed 8 false second causes: interval lower bound at or below 0 and point at most +2.0.
+- **G2:** published-patient benchmark (145, seed 21, 15 questions), top-1 at 15 questions vs `x11_bench_default.csv`: interval upper bound above 0 and point at least −2.0.
+- **G3:** seed 8 mean question effort at most 1.5× the defaults'.
+- **Adoption:** only if C, G1, G1b, G2 and G3 all pass.
+- **Secondary:** exact set by number of causes, all true genes in the top 5, hidden-gene patients, organ questions asked per patient and their answers.
+
+## Experiment 14 (added 2026-12-19, before any run): more evidence about a further cause
+**Why.** In about half the multi-cause patients, the second disease's features never come up in 15 questions (Experiment 12 follow-up). An exploratory check on throwaway patients (seed 99, 30 two-/three-cause patients, never used for a decision) found two more losses:
+- The question scorer always hits its cap of 1,500 explanations. It drops a median 6% of the probability (13% at the 90th percentile), and a missed true gene keeps a median 86% of its weight.
+- In 19% of question choices, the missed true gene isn't among the 25 leading units that supply the questions.
+
+**Candidates** (others at defaults; dev only, 15 questions, each open question uses one of the 15):
+- **E1** `open_questions` 2 (new): once confidence reaches 0.9, ask an open question ("anything else?"), up to twice. It reveals one recorded symptom, at random, not yet covered. It costs 1, and the simulated answer comes from the patient's own record only.
+- **E2** `open_questions` 4.
+- **E3** `explainer_units` 10 (new): the question pool also gets the symptoms of the 10 units, outside the most likely explanation, that best explain its leftover "yes" symptoms.
+- **E4** `ig_max_hyps` 6000 (new setting; default 1500).
+- **E5** E1 + E3 + E4.
+
+**Reference:** current defaults. Steps, lines and guards as in Experiment 13:
+- **S1:** seed 5 vs `x12_s5_default.csv`. Eligible if single-cause exact set falls by at most 2.0 and false second causes rise by at most 2.0 (points). The largest two + three causes exact-set gain advances if at least +5.0; on a tie, the lower mean effort. Otherwise stop.
+- **C:** seed 9, not used before. Two + three causes exact-set gain with a 95% interval above 0.
+- **G1:** seed 9 single-cause exact set: interval upper bound above 0 and point at least −2.0.
+- **G1b:** seed 9 false second causes: interval lower bound at or below 0 and point at most +2.0.
+- **G2:** published-patient benchmark (145, seed 21, 15 questions), top-1 at 15 questions vs `x11_bench_default.csv`: interval upper bound above 0 and point at least −2.0.
+- **G3:** seed 9 mean question effort at most 1.5× the defaults'.
+- **Adoption:** only if C, G1, G1b, G2 and G3 all pass.
+- **Secondary:** exact set by number of causes, all true genes in the top 5, hidden-gene patients, open questions asked per patient.
+
+## Experiment 15 (added 2026-12-19, before any run): fewer unsolved cases and a more accurate "new disease"
+**Why.** Exploratory look at the current-default runs (seeds 5 and 9, `x15_s5_e2.csv`, `x15_s9_e2.csv`):
+- 12 of 300 single-cause patients end with no gene named (none at 50%+). P(unsolved) is under 0.5 in all of them. Every one had the true gene leading at some step, and mostly "no" answers then pushed it under 50%.
+- These patients never reach 90% confidence, so they never get the "anything else?" questions (Experiment 14).
+- Hidden-gene ("new disease") patients do worst: 11 of 60 are solved; 15 of 60 end with nothing named, 10 of those with the true gene not first.
+- 10 of 37 "new disease" flags were on patients without a hidden gene.
+
+**Candidates** (others at defaults; dev only, 15 questions):
+- **F1** `open_when_unnamed` 5 (new): the open questions are also asked while no gene is named after 5 questions, not only once confident. Still at most 4 in total.
+- **F2** `open_when_unnamed` 0: the same from the first question.
+- **F3** `p_new_disease` 0.35 (default 0.25, tuned 2026-12-10 under old defaults).
+- **F4** `matchmaker_pseudocount` 0.25 (default 0.5): trust matched patients more.
+
+**Reference:** current defaults (including `open_questions` 4).
+
+**Design:** 300 dev patients per run, `--dual 0.2 --triple 0.1 --holdout 0.3`: 60 two-cause, 90 hidden-gene, 30 three-cause, 120 single-cause. 15 questions. Scored with `scripts/multi_score.py`.
+
+**Primary measure P:** exact named set, single-cause and hidden-gene patients pooled (210). Ending with nothing named or a wrong gene both count as misses.
+
+**Steps:**
+- **S1, screen:** seed 10 (not used before), defaults rerun plus each candidate. A candidate is eligible if, in point values, single-cause exact set falls by at most 2.0, wrong gene named (single + hidden) rises by at most 2.0, and two + three causes exact set falls by at most 3.0. The eligible candidate with the largest gain in P advances, if that gain is at least +3.0; on a tie, the lower mean effort. Otherwise stop.
+- **C, confirm:** seed 11, not used before. Gain in P with a 95% interval above 0.
+- **G1:** seed 11 single-cause exact set: interval upper bound above 0 and point at least −2.0.
+- **G1b:** seed 11 wrong gene named (single + hidden): interval lower bound at or below 0 and point at most +2.0.
+- **G1c:** seed 11 false second cause in single-cause patients: interval lower bound at or below 0 and point at most +2.0.
+- **G1d:** seed 11 two + three causes exact set: interval upper bound above 0 and point at least −3.0.
+- **G2:** published-patient benchmark (145, seed 21, 15 questions), top-1 at 15 questions vs `x15_bench_e2.csv` (current defaults): interval upper bound above 0 and point at least −2.0.
+- **G3:** seed 11 mean question effort at most 1.5× the defaults'.
+- **Adoption:** only if C, G1, G1b, G1c, G1d, G2 and G3 all pass.
+- **Secondary:** nothing named (single + hidden); hidden gene named exactly and flagged new; "new disease" flags on single-cause patients; all true genes in the top 5.
+
+## Experiment 16 (added 2026-12-20, before any screen or confirmation run): a stronger undescribed-disease profile, then "anything else?" while unsolved
+**Why.** In Experiment 15, F1 (`open_when_unnamed` 5) named the hidden gene more often but also wrong genes (11.1% → 25.6%). In those wrong cases (seed 10) the true gene was mostly second and the decoy only just over 50%. Nearly every hidden gene had two matched patients, but their evidence counted for little. A matched patient with only a close parent of a symptom gets credit 0.5 per ontology step. Exploratory check on throwaway patients (seed 99, 60 hidden-gene patients, never used for decisions), all with `open_when_unnamed` 5, hidden-gene exact / wrong gene vs defaults:
+- trigger alone: +5.0 / +8.3
+- + `matchmaker_pseudocount` 0.25: +11.7 / +1.7
+- + `matchmaker_beta` 0.8 (new): +15.0 / +1.7
+- + `new_disease_scale` 3.0: +3.3 / −1.7
+
+**Candidates** (others at defaults; dev only, 15 questions):
+- **H1** `open_when_unnamed` 5 + `matchmaker_beta` 0.8
+- **H2** `open_when_unnamed` 5 + `matchmaker_pseudocount` 0.25
+- **H3** `open_when_unnamed` 5 + both
+- **H4** `matchmaker_beta` 0.8 alone (profile change without the trigger)
+
+**Reference:** current defaults.
+
+**Design:** as Experiment 15 (300 dev patients, `--dual 0.2 --triple 0.1 --holdout 0.3`; 120 single-cause, 90 hidden-gene, 60 two-cause, 30 three-cause). Primary measure P: exact named set for single-cause + hidden-gene patients (210).
+
+**Steps:** as Experiment 15, with fresh seeds. Seed 10 shaped these candidates, so the screen moves to seed 12.
+- **S1, screen:** seed 12 (not used before), defaults plus H1–H4. The same eligibility lines as Experiment 15: single-cause exact −2.0 at most; wrong gene named (single + hidden) +2.0 at most; two + three causes exact −3.0 at most. The eligible candidate with the largest gain in P advances, if at least +3.0; on a tie, the lower mean effort. Otherwise stop.
+- **C, confirm:** seed 11 (not used before): gain in P with a 95% interval above 0.
+- **Guards G1, G1b, G1c, G1d, G2, G3:** exactly as in Experiment 15 (seed 11; published-patient benchmark vs `x15_bench_e2.csv`).
+- **Adoption:** only if C and every guard pass.
+
+## Experiment 17 (added 2026-12-20, before any screen or confirmation run): fewer false "new disease" labels
+**Why.** Since Experiment 16, more patients whose disease is listed get the "new disease" label (seed 11: 13 vs 4 of 210). In every case the gene is known and usually right, and its "new disease" explanation outweighs its known diseases. A likely cause: the matched patients of a known gene mostly have its known disease, and with more credit (`matchmaker_beta` 0.8, `matchmaker_pseudocount` 0.25) the "new disease" explanation becomes a looser copy of it.
+
+**New test group:** `run_benchmark.py --expansion F` adds F × n patients after the others (the first n stay the same for a seed). Each has a gene with two or more known disease entries; only the patient's own entry is hidden (`hide_rows`), so the gene stays known. These are phenotypic-expansion patients: the right call is the gene, ideally with the "new disease" label.
+
+**Exploratory check** (throwaway seed 99, never used for decisions):
+- A label-only margin can't separate the two groups. False labels had new/known ratios of 22 and 8,285; true expansion labels ranged from 1.2 to 12 million. `new_label_margin` 3 changed nothing, so it isn't a candidate.
+- `matchmaker_known` 1.0 cut expansion labels from 40% to 12.5%.
+
+**Candidates** (others at defaults; dev only, 15 questions):
+- **K1** `known_gene_mm_beta` 0.5 + `known_gene_mm_pseudocount` 0.5: genes with known diseases keep the matched-patient weighting from before Experiment 16
+- **K2** `known_gene_mm_beta` 0.5 only
+- **K3** `matchmaker_known` 1.0: matched patients also raise the gene's known diseases
+- **K4** `expansion_factor` 0.1 (default 0.2): lower prior for a new disease in a known gene
+
+**Reference:** current defaults (after Experiment 16).
+
+**Design:** `--n 300 --dual 0.2 --triple 0.1 --holdout 0.3 --expansion 0.3`: 120 single-cause, 60 two-cause, 30 three-cause, 90 hidden-gene, 90 expansion patients. 15 questions.
+
+**Primary measure P:** share of patients with a listed disease (single + two + three causes, 210) whose top gene carries the "new disease" label. Lower is better.
+
+**Steps:**
+- **S1, screen:** seed 13 (not used before). Eligible if, in point values:
+  - listed-disease exact set falls by at most 2.0
+  - single-cause + hidden-gene exact set falls by at most 2.0
+  - wrong gene named (single + hidden) rises by at most 2.0
+  - hidden gene named and labelled new falls by at most 3.0
+  - expansion exact set falls by at most 3.0
+  - expansion named and labelled new falls by at most 5.0
+
+  The eligible candidate with the largest cut in P advances if the cut is at least 2.0 points; on a tie, the lower mean effort. Otherwise stop.
+- **C, confirm:** seed 14 (not used before). The change in P has a 95% interval below 0.
+- **Guards (seed 14):**
+  - **G1** listed-disease exact: upper bound above 0, point at least −2.0
+  - **G1b** single + hidden exact: upper bound above 0, point at least −2.0
+  - **G1c** wrong gene named (single + hidden): lower bound at or below 0, point at most +2.0
+  - **G1d** hidden gene named and labelled new: point at least −3.0
+  - **G1e** expansion exact: point at least −3.0
+  - **G1f** expansion named and labelled new: point at least −5.0
+  - **G2** published-patient top-1 at 15 questions vs `x17_bench_h3.csv` (current defaults): upper bound above 0, point at least −2.0
+  - **G3** mean effort at most 1.5× the defaults'
+- **Adoption:** only if C and every guard pass.
+
+## Experiment 17 results (2026-12-20, dev)
+- **S1, screen (seed 13), vs a defaults rerun (`x18_s13_default.csv`).** P = share of listed-disease patients (210) whose top gene is labelled "new disease"; defaults 6.7% (single 2.5%, two + three causes 12.2%).
+
+| Candidate | **P** | Listed exact | Hidden named + new | Expansion exact | Expansion named + new | Eligible |
+|---|---|---|---|---|---|---|
+| K1 known genes keep old weighting | −5.7 [−9.0, −2.9] | +0.0 | +3.3 | **−8.9** | **−14.4** | no |
+| K2 known genes keep old `matchmaker_beta` | −3.8 | −0.5 | +5.6 | **−5.6** | **−11.1** | no |
+| K3 `matchmaker_known` 1.0 | −5.2 [−9.0, −1.9] | +0.0 | −1.1 | +8.9 | **−22.2** | no |
+| K4 `expansion_factor` 0.1 | −3.3 | **−2.4** | +2.2 | −1.1 | **−5.6** | no |
+
+  Single + hidden exact and wrong genes stayed within their lines for all four. **No candidate is eligible; the experiment stops and nothing is adopted.** No confirmation or guard runs; seed 14 stays unused.
+- **Reading.** Every change that removes false labels on listed diseases removes correct labels on expansion patients about two to four times as often. On this benchmark the label can't tell "a listed disease whose patients show more than its annotation" from "a disease of this gene that isn't listed". K3 is the notable trade: expansion patients get the right gene more often (+8.9), but the label then names a listed disease of that gene instead of "new disease".
+- **Defaults on the new expansion group** (90 patients, known gene, own entry hidden): 57.8% named exactly, 36.7% named with the "new disease" label, 26.7% nothing named, 15.6% wrong gene.
+
+## Experiment 16 results (2026-12-20, dev)
+- **S1, screen (seed 12), vs a defaults rerun (`x17_s12_default.csv`).** P = exact set, single-cause + hidden-gene patients (210):
+
+| Candidate | **P** | 1 cause exact | Wrong gene named (1 + hidden) | 2 + 3 causes exact | Hidden exact | Eligible |
+|---|---|---|---|---|---|---|
+| H1 trigger + `matchmaker_beta` 0.8 | +3.8 [−1.4, +9.5] | −1.7 | **+2.4** | +2.2 | +11.1 | no (wrong gene) |
+| H2 trigger + `matchmaker_pseudocount` 0.25 | +0.5 | −1.7 | **+5.2** | +2.2 | +3.3 | no (wrong gene) |
+| H3 trigger + both | **+7.6** [+2.4, +13.3] | +0.0 | +0.0 | −2.2 | +17.8 | yes |
+| H4 `matchmaker_beta` 0.8 alone | +2.9 | −1.7 | +1.0 | +1.1 | +8.9 | yes (below +3.0) |
+
+  H3 advances.
+- **C, confirm (seed 11, `x17_s11_default.csv` vs `x17_s11_h3.csv`):** P +10.5 [+5.2, +16.2], 67.1% → 77.6%. **PASS.**
+- **G1** single-cause exact: +2.5 [−2.5, +7.5]. PASS.
+- **G1b** wrong gene named (single + hidden): +1.0 [−2.9, +4.8]. PASS.
+- **G1c** false second cause: +0.8 [+0.0, +2.5]. PASS.
+- **G1d** two + three causes exact: +5.6 [−3.3, +14.4]. PASS.
+- **G2** published-patient top-1 at 15 questions (`x17_bench_h3.csv` vs `x15_bench_e2.csv`): 42.1% → 42.1%, +0.0 [−8.3, +8.3]. PASS.
+- **G3** mean effort 17.6 → 17.7 (1.0×). PASS.
+- **Adopted** (2026-12-20): `open_when_unnamed` 5, `matchmaker_beta` 0.8, `matchmaker_pseudocount` 0.25.
+- **Secondary (seed 11):**
+  - Hidden-gene exact 35.6% → 56.7% (+21.1 [+10.0, +32.2]); nothing named 45.6% → 23.3%; wrong gene 18.9% → 20.0%.
+  - Single-cause nothing named 6.7% → 3.3%.
+  - All true genes in the top 5 (single + hidden) +7.1 [+3.3, +11.4].
+  - **Cost:** "new disease" labels on patients whose disease is known rose: single-cause 1.7% → 4.2%, two + three causes 2.2% → 8.9% (+6.7 [+1.1, +13.3]). The gene is usually still right; the label "new disease" is not.
+- **Deviation:** none from the steps. The screen seed moved from 10 to 12 before any run, as pre-registered, because seed 10 had shaped the candidates.
+- **Website:** shows the same "anything else?" step when no gene is named after 5 questions.
+
+## Experiment 15 results (2026-12-19, dev)
+- **S1, screen (seed 10), vs a defaults rerun (`x16_s10_default.csv`).** P = exact set, single-cause + hidden-gene patients (210):
+
+| Candidate | **P** | 1 cause exact | Wrong gene named (1 + hidden) | 2 + 3 causes exact | Hidden exact | Hidden nothing named | Eligible |
+|---|---|---|---|---|---|---|---|
+| F1 `open_when_unnamed` 5 | +4.8 [+1.0, +8.6] | +0.8 | **+6.2** [+1.9, +10.5] | −1.1 | +10.0 | −24.4 | no (wrong gene) |
+| F2 `open_when_unnamed` 0 | +3.8 [−1.4, +9.0] | −0.8 | **+3.8** | −2.2 | +10.0 | −18.9 | no (wrong gene) |
+| F3 `p_new_disease` 0.35 | +4.3 [+0.5, +8.6] | +3.3 | −1.4 | **−8.9** | +5.6 | −4.4 | no (2 + 3 causes) |
+| F4 `matchmaker_pseudocount` 0.25 | +2.9 [+0.0, +6.2] | +1.7 | +1.4 | −1.1 | +4.4 | −7.8 | yes |
+
+  Only F4 is eligible, and its gain (+2.9) is below the +3.0 line. **The experiment stops; nothing is adopted.** No confirmation or guard runs.
+- **Reading.** Asking "anything else?" in unsolved states (F1) cuts hidden-gene patients with nothing named from 57.8% to 33.3%. Hidden-gene exact rises +10.0 [+2.2, +17.8]. But wrong genes named in hidden-gene patients rise from 11.1% to 25.6%: the extra findings lift a decoy's known disease past 50% more often than the true gene's undescribed disease. The wrong-gene line blocked trading "unsolved" for wrong answers. A higher new-disease prior (F3) helps single-cause and hidden-gene patients but costs two-/three-cause patients 8.9 points.
+- **Defaults rerun:** single-cause exact 93.3%, hidden-gene exact 31.1% (nothing named 57.8%), two + three causes exact 46.7%.
+
+## Experiment 14 results (2026-12-19, dev)
+- **S1, screen (seed 5), vs defaults (`x12_s5_default.csv`):**
+
+| Candidate | 1 cause exact | False 2nd cause | 2 causes exact | 3 causes exact | **2 + 3 exact** | Effort |
+|---|---|---|---|---|---|---|
+| E1 `open_questions` 2 | +0.7 | −0.7 | +4.0 | +6.7 | +5.0 [−2.5, +12.5] | 19.1 → 18.6 |
+| **E2 `open_questions` 4** | +1.3 | −0.7 | +9.3 | +6.7 | **+8.3 [+0.8, +15.8]** | 19.1 → 18.0 |
+| E3 `explainer_units` 10 | +0.0 | +0.0 | −1.3 | +0.0 | −0.8 [−2.5, +0.0] | 19.1 → 19.1 |
+| E4 `ig_max_hyps` 6000 | +2.0 | +0.0 | +1.3 | +0.0 | +0.8 [−3.3, +5.0] | 19.1 → 18.8 |
+| E5 E1 + E3 + E4 | +2.0 | +0.0 | +6.7 | +4.4 | +5.8 [−1.7, +13.3] | 19.1 → 18.7 |
+
+  All eligible. **E2 advances.** Open questions asked per patient: 2.5 (one cause 2.54, two 2.61, three 2.53).
+- **C, fresh patients (seed 9), E2 vs defaults:** two + three causes exact set 15.8 → 24.2, **+8.3 [+3.3, +14.2]. Pass.** Two causes 24.0 → 38.7, +14.7 [+6.7, +24.0]; three causes 2.2 → 0.0. All true genes in the top 5: +8.3 [+0.8, +15.8]. Hidden gene: +0.0.
+- **G1, single cause:** 90.7 → 91.3, +0.7 [+0.0, +2.0]. Pass.
+- **G1b, false second cause:** 0.0 → 0.0. Pass.
+- **G2, published-patient benchmark (145, same patients as `x11_bench_default.csv`):** top-1 at 15 questions 42.1 → 42.1, +0.0 [−2.8, +2.8]. Pass. Top-3 −2.1 [−5.5, +0.7], top-10 +0.7; exact named set +0.0. About 0.8 open questions per patient; effort 17.0 → 16.9.
+- **G3, effort (seed 9):** 18.3 → 17.3, 0.95×. Pass.
+
+**Decision: adopted.** `open_questions` 4 is the default (`twentygenes/config.py`). `explainer_units` stays 0 and `ig_max_hyps` stays 1500.
+- **Scope:** the open question is part of the simulated question loop (`twentygenes/runner.py`). It was added to the website the same day, outside the experiment.
+- **Note for later comparisons:** reference runs made before this change have open questions off.
+
+## Experiment 13 results (2026-12-18, dev)
+- **S1, screen (seed 5), vs defaults (`x12_s5_default.csv`):**
+
+| Candidate | 1 cause exact | False 2nd cause | 2 causes exact | 3 causes exact | **2 + 3 exact** | Effort |
+|---|---|---|---|---|---|---|
+| O1 organ questions | +0.7 | +0.0 | +1.3 | +0.0 | +0.8 [−4.2, +6.7] | 19.1 → 19.1 |
+| O2 O1 + `slack_unexplained` | +3.3 | +0.0 | +2.7 | +0.0 | +1.7 [−5.8, +9.2] | 19.1 → 25.5 |
+| **O3 O2 + `ig_target` genes** | +2.0 | −0.7 | +8.0 | +0.0 | **+5.0 [−1.7, +11.7]** | 19.1 → 25.9 |
+
+  All eligible. **O3 advances**, at exactly the +5.0 line. Without organ questions, the same settings (Experiment 11's M3) scored +5.8 on these patients, so organ questions added nothing on top in the screen.
+- **Organ questions asked (seed 5, O3):** 2.0 per single-cause patient (93% "no"), 0.9 per two-cause and 0.9 per three-cause patient (about 30% "yes"). The picker uses them mostly to rule diseases out, not to find a further cause.
+- **C, fresh patients (seed 8), O3 vs defaults:** two + three causes exact set 26.7 → 29.2, **+2.5 [−4.2, +9.2]. Fail.** Two causes +6.7 [−2.7, +17.3], three causes −4.4.
+- **G1, single cause:** 92.7 → 93.3, +0.7 [−4.0, +4.7]. Pass.
+- **G1b, false second cause:** 0.7 → 0.7. Pass.
+- **G2, published-patient benchmark (145):** top-1 at 15 questions 42.1 → 43.4, +1.4 [−5.5, +8.3]. Pass. Top-3 −4.8, top-10 +0.0; effort there 17.0 → 30.5.
+- **G3, effort (seed 8):** 18.4 → 25.1, 1.36×. Pass.
+
+**Decision: not adopted; defaults unchanged** (`organ_questions` off).
+
+## Experiment 12 results (2026-12-18, dev)
+- **Check:** the screen run's default named set equals `x12_s5_default.csv` (the change only adds logged columns).
+- **S1, screen (seed 5), vs defaults:**
+
+| Line | 1 cause exact | False 2nd cause | 2 causes exact | 3 causes exact | **2 + 3 exact** |
+|---|---|---|---|---|---|
+| 0.4 | +0.0 | +0.0 | +0.0 | +0.0 | +0.0 |
+| 0.3 | +0.0 | +0.7 | +0.0 | +2.2 | +0.8 [+0.0, +2.5] |
+| 0.2 | +0.0 | +0.7 | +1.3 | +4.4 | **+2.5 [+0.0, +5.8]** |
+
+  All lines are eligible, but the best gain (+2.5 at 0.2) is below the +5.0 line. **The experiment stops; not adopted.** No confirmation or guard runs.
+- **Exploratory follow-up** (not part of the test; `scripts/naming_diag.py`, same 120 seed-5 multi-cause patients, last step): 128 true genes are not named.
+  - Only 8 have P(involved) ≥ 0.2. Most sit at 1–20%. They rank in the top 5 only because hundreds of decoys sit far lower.
+  - In 56 of the 120 patients, the named genes explain every "yes" symptom. The missed disease's distinctive features never came up.
+  - The largest group a lower line could reach is 17 genes at 5–20% that explain a leftover symptom. Naming them would need a line near 0.05, with an untested cost in false second causes.
+
+## Experiment 11 results (2026-12-18, dev)
+- **Reference check:** the defaults rerun on seed 5 (`x12_s5_default.csv`) reproduces `x9_multi_old.csv` exactly. Δ is against the rerun.
+- **S1, screen (seed 5), vs defaults:**
+
+| Candidate | 1 cause exact | False 2nd cause | 2 causes exact | 3 causes exact | **2 + 3 exact** | Effort |
+|---|---|---|---|---|---|---|
+| M1 `slack_unexplained` | +1.3 | +0.0 | +1.3 | +0.0 | +0.8 [−5.0, +6.7] | 19.1 → 26.0 |
+| M2 `ig_target` genes | +2.7 | −0.7 | +4.0 | +0.0 | +2.5 [−3.3, +8.3] | 19.1 → 19.1 |
+| **M3 M1 + M2** | +2.0 | −0.7 | +9.3 | +0.0 | **+5.8 [−0.8, +12.5]** | 19.1 → 26.1 |
+| M4 prior 0.15 / 0.08 | +2.0 | +0.0 | +2.7 | +0.0 | +1.7 [−3.3, +6.7] | 19.1 → 18.8 |
+
+  All four are eligible. **M3 advances** (+5.8, above the +5.0 line). Hidden-gene patients: M3 +13.3, M4 −6.7. The three-cause exact set stays at 2.2% under every candidate.
+- **C, fresh patients (seed 7), M3 vs defaults:** two + three causes exact set 32.5 → 34.2, **+1.7 [−5.0, +8.3]. Fail.** Two causes 46.7 → 48.0, three causes 8.9 → 11.1.
+- **G1, single cause:** 90.0 → 88.7, −1.3 [−6.0, +3.3]. Pass.
+- **G1b, false second cause:** 0.0 → 0.0. Pass.
+- **G2, published-patient benchmark (145, reference `x11_bench_default.csv`, same patients):** top-1 at 15 questions 42.1 → 40.7, −1.4 [−8.3, +6.2]. Pass. Top-3 64.8 → 60.0, top-10 80.7 → 82.8. Effort there 17.0 → 29.5.
+- **G3, effort (seed 7):** 19.2 → 25.6, 1.33×. Pass.
+- **Secondary (seed 7):** all true genes in the top 5, two + three causes, 59.2 → 70.0, +10.8 [+2.5, +19.2] (two causes +10.7, three +11.1). On seed 5 the same measure was −1.7 [−10.0, +6.7], so the ranking gain is not consistent across seeds. Hidden gene +0.0.
+
+**Decision: not adopted; defaults unchanged** (`slack_unexplained` off, `ig_target` "units"). The screen gain did not hold on fresh patients.
+
 ## Experiment 10 results (2026-12-17, dev)
 - **C1, screen (seed 5), each vs current defaults, two + three causes exact set:**
   - N = 5: +5.0 [−1.7, +11.7], effort 19.1 → 36.6

@@ -188,6 +188,7 @@ def test_single_case(kb):
 def test_new_disease(kb):
     """Leave-one-gene-out: hide GENEA's disease. Matchmaking + mouse evidence should still find it."""
     from twentygenes.evidence import GeneEvidence
+    from dataclasses import replace
     case = [c for c in usable_cases(load_cases(os.path.join(FIX, "phenopackets")), kb) if c.case_id == "case1"][0]
     calls = all_calls(case.genes) + [GeneCall("UNCHAR1", 0.4, "het"), GeneCall("UNCHAR2", 0.4, "het")]
     ev = GeneEvidence()
@@ -209,6 +210,44 @@ def test_new_disease(kb):
     b2.update()
     top2, p2 = b2.ranked_genes()[0]
     assert top2 == "GENEA" or p2 < 0.9, b2.ranked_genes()[:4]
+    # matchmaker_beta: more credit when the matched patient has only a parent of the symptom
+    # (other patient: seizure; asked: its child HP:0007359), the same for an exact match
+    probs = {}
+    for beta in (0.0, 0.8):
+        bb = Belief(kb, replace(Config(), matchmaker_beta=beta), calls, case.age_years, case.sex,
+                    matchmaker={"GENEA": [other_patient]}, hide_genes={"GENEA"})
+        i = bb.units.index((-1, "GENEA"))
+        probs[beta] = bb._new_disease_probs(["HP:0007359", "HP:0001250"], [i])[1][0]
+    assert probs[0.8][0] > probs[0.0][0] and abs(probs[0.8][1] - probs[0.0][1]) < 1e-12, probs
+    # known_gene_mm_beta: applies only to a gene that still has known diseases
+    for hide, changes in (({"GENEA"}, False), ((), True)):
+        vals = []
+        for kb_beta in (0.0, 0.3):
+            bb = Belief(kb, replace(Config(), known_gene_mm_beta=kb_beta), calls, case.age_years, case.sex,
+                        matchmaker={"GENEA": [other_patient]}, hide_genes=hide)
+            vals.append(bb._new_disease_probs(["HP:0007359"], [bb.units.index((-1, "GENEA"))])[1][0, 0])
+        assert (vals[1] < vals[0]) == changes, (hide, vals)
+    # hide_rows: hiding GENEA's only disease entry makes it an unknown gene, like hide_genes
+    bh = Belief(kb, Config(), calls, case.age_years, case.sex, hide_rows={kb.gene_diseases["GENEA"][0]})
+    bg = Belief(kb, Config(), calls, case.age_years, case.sex, hide_genes={"GENEA"})
+    assert bh.units == bg.units and np.allclose(bh.unit_prior, bg.unit_prior) and bh.known_rows("GENEA") == []
+    # new_label_margin: label only; a known gene needs new > margin x known
+    bk = Belief(kb, Config(), calls, case.age_years, case.sex)
+    for t in case.present:
+        bk.set_answer(t, "yes")
+    bk.update()
+    bk.cfg = replace(bk.cfg, new_label_margin=0.0)
+    assert bk.gene_is_new("GENEA")
+    bk.cfg = replace(bk.cfg, new_label_margin=1e9)
+    assert not bk.gene_is_new("GENEA")
+    b.cfg = replace(b.cfg, new_label_margin=1e9)
+    assert b.gene_is_new("GENEA"), "a hidden gene has no known diseases: the margin can't block its label"
+    # wording: a gene with known diseases gets "new or atypical form"; split of p_new by gene type
+    assert b.new_label("GENEA") == "possible new disease"
+    assert bk.new_label("GENEA") == "possible new or atypical form of a known disease"
+    pk, pu, pa = bk.p_new_disease(True), bk.p_new_disease(False), bk.p_new_disease()
+    assert max(pk, pu) <= pa + 1e-9 and pa <= pk + pu + 1e-9, (pk, pu, pa)   # parts may overlap in pairs
+    assert b.p_new_disease(known_gene=True) <= b.p_new_disease(known_gene=False) + 1e-12
 
 
 def test_dual_case(kb):
@@ -221,6 +260,44 @@ def test_dual_case(kb):
     b.update()
     genes = set(b.top_gene_sets(1)[0][0])
     assert genes == {"GENEA", "GENEC"}, b.top_gene_sets(3)
+    # second_name_line: GENEA's symptoms plus one of GENEC's leave GENEC at about 26%
+    bp = Belief(kb, Config(), all_calls(sim.true_genes), 40.0, sim.sex)
+    for t in list(cases["case1"].present) + ["HP:0000365"]:
+        bp.set_answer(t, "yes")
+    bp.update()
+    p = dict(bp.ranked_genes())
+    assert p["GENEA"] >= 0.5 and 0.2 <= p["GENEC"] < 0.3, p
+    assert bp.named_genes(0) == bp.leading_genes() == ("GENEA",)
+    assert bp.named_genes(0.3) == ("GENEA",)                    # below the line
+    assert bp.named_genes(0.2) == ("GENEA", "GENEC")
+    assert bp.named_genes(1e-4) == ("GENEA", "GENEC")           # decoys explain nothing left over
+    from dataclasses import replace
+    bp.cfg = replace(Config(), second_name_line=0.2)
+    assert bp.leading_genes() == ("GENEA", "GENEC") and bp.confidence() <= p["GENEC"] + 1e-9
+    # explainer_units: GENEC best explains the symptom GENEA leaves over, so its symptoms can be asked
+    from twentygenes.questions import explainer_units, question_pool, information_gain
+    if len(bp.top_hypothesis()[0]) == 1:
+        ex = explainer_units(bp, 3)
+        assert ex and bp.unit_genes[ex[0]] == "GENEC", [bp.unit_genes[i] for i in ex]
+        assert "GENEA" not in {bp.unit_genes[i] for i in ex}
+        bx = Belief(kb, replace(Config(), explainer_units=3), all_calls(sim.true_genes), 40.0, sim.sex)
+        for t in list(cases["case1"].present) + ["HP:0000365"]:
+            bx.set_answer(t, "yes")
+        bx.update()
+        assert set(question_pool(bp)) <= set(question_pool(bx))
+    # ig_max_hyps: a smaller cap still gives a finite, non-negative gain
+    bc = Belief(kb, replace(Config(), ig_max_hyps=5), all_calls(sim.true_genes), 40.0, sim.sex)
+    for t in cases["case1"].present:
+        bc.set_answer(t, "yes")
+    bc.update()
+    g = information_gain(bc, question_pool(bc))
+    assert len(g) and np.isfinite(g).all() and (g >= -1e-9).all()
+    # GENEA's symptoms alone: nothing is left unexplained, so no second gene at any line
+    b1 = Belief(kb, Config(), all_calls(sim.true_genes), 40.0, sim.sex)
+    for t in cases["case1"].present:
+        b1.set_answer(t, "yes")
+    b1.update()
+    assert b1.named_genes(1e-4) == b1.named_genes(0), b1.ranked_genes()[:3]
 
 
 def test_triple_case(kb):
@@ -270,6 +347,19 @@ def test_question_is_useful(kb):
     assert q is not None and ig > 0
     assert q in {"HP:0000505", "HP:0000252", "HP:0001250", "HP:0007359", "HP:0004322", "HP:0000107",
                  "HP:0000478", "HP:0000152", "HP:0001507", "HP:0000077"}, q
+    # organ_questions: the organ-system terms join the pool unless already answered or implied
+    from dataclasses import replace
+    from twentygenes.questions import organ_terms, question_pool
+    organs = organ_terms(kb)
+    assert organs and all(kb.onto.parents.get(t) and "HP:0000118" in kb.onto.parents[t] for t in organs)
+    bo = Belief(kb, replace(Config(), organ_questions=True), all_calls([("GENEA", "het")]), 1.0, None)
+    bo.set_answer("HP:0001263", "yes")
+    bo.update()
+    pool = set(question_pool(bo))
+    implied = kb.onto.implied(["HP:0001263"])
+    assert {t for t in organs if t not in implied} <= pool
+    assert not (implied & pool)
+    assert set(question_pool(b)) <= pool
 
 
 def test_simulator(kb):
@@ -285,6 +375,34 @@ def test_simulator(kb):
     rec = from_case(cases["case1"], kb, np.random.default_rng(3), mode="record")
     assert rec.answer("HP:0001250") == "yes" and rec.answer("HP:0000505") == "no"
     assert rec.answer("HP:0000107") == "unknown"  # unrecorded -> "unknown" in record mode
+    # open question: a recorded symptom not yet covered, then None once all are known
+    vs = from_case(cases["case1"], kb, np.random.default_rng(4), mode="exam")
+    usable = {t for t in vs.present if t in kb.term_index}
+    answers = {}
+    for _ in range(len(usable)):
+        t = vs.volunteer(answers, kb)
+        assert t in usable and t not in answers
+        answers[t] = "yes"
+    assert vs.volunteer(answers, kb) is None
+    # in the runner: confident at once (stop_confidence ~0), so question 1 is the open question
+    from dataclasses import replace
+    from twentygenes.runner import run_case
+    sim2 = from_case(cases["case1"], kb, np.random.default_rng(5), mode="exam")
+    steps = run_case(sim2, kb, replace(Config(), open_questions=1, stop_confidence=1e-6), "twentygenes",
+                     all_calls([("GENEA", "het")]), np.random.default_rng(5), n_initial=1, max_questions=3)
+    assert steps[1]["answer"] == "volunteered" and steps[1]["question"] in usable
+    assert [s["answer"] for s in steps[2:]].count("volunteered") == 0
+    # open_when_unnamed: also asked while no gene is named (never confident here), not when one is
+    calls3 = all_calls([("GENEA", "het"), ("GENEB", "het"), ("GENEC", "het")])
+    for cid, named in (("case2", False), ("case1", True)):
+        runs = {}
+        for w in (-1, 0):
+            sim3 = from_case(cases[cid], kb, np.random.default_rng(5), mode="exam")
+            runs[w] = run_case(sim3, kb, replace(Config(), open_when_unnamed=w, stop_confidence=0.999999), "twentygenes",
+                               calls3, np.random.default_rng(5), n_initial=1, max_questions=3)
+        assert bool(runs[0][0]["set_genes"]) == named
+        assert "volunteered" not in [s["answer"] for s in runs[-1]]
+        assert (runs[0][1]["answer"] == "volunteered") == (not named)
 
 
 def test_costs_and_demographics(kb):
@@ -354,6 +472,20 @@ def test_demographics_and_slack(kb):
     bs.update()
     assert choose_question(bs, n_asked=4)[0] == q
     assert choose_question(bs, n_asked=5) == (q0, best)
+    # slack_unexplained: plain picker while a 'yes' symptom is unexplained, cheap picker otherwise
+    from twentygenes.questions import has_unexplained
+    bu = Belief(kb, replace(Config(), cost_slack=0.3, slack_unexplained=True), all_calls([("GENEA", "het")]), 1.0, None)
+    bu.set_answer("HP:0001263", "yes")
+    bu.update()
+    assert choose_question(bu) == ((q0, best) if has_unexplained(bu) else (q, ig))
+    cases = {c.case_id: c for c in usable_cases(load_cases(os.path.join(FIX, "phenopackets")), kb)}
+    sim = merge_cases(cases["case1"], cases["case4"], kb, np.random.default_rng(0))
+    b2 = Belief(kb, Config(), all_calls([g for g in sim.true_genes if g[0] == "GENEA"]), 40.0, sim.sex,
+                allow_pairs=False, allow_new=False)
+    for t in sim.present:
+        b2.set_answer(t, "yes")
+    b2.update()
+    assert has_unexplained(b2)      # GENEC's symptoms are left over when only GENEA is a candidate
 
 
 def test_gene_profile_and_constraint(kb):

@@ -83,16 +83,16 @@ py scripts/demo.py --terms HP:0001250,HP:0001263 --age 2 --genes my_candidates.t
    - one disease
    - two diseases (a 10% prior)
    - three diseases (5%)
-   - "a new disease in this gene"
+   - "a new disease in this gene". For a gene that already has known diseases, the website says "a new or atypical form of a known disease": the model can't tell a disease of the gene not described yet from a broader form of a listed one (Experiment 17 in `PREREGISTRATION.md`).
 2. **Prior from DNA.** The variant score is multiplied by inheritance fit: a single heterozygous hit in a recessive gene is down-weighted 50×. It is then divided by the number of diseases linked to the gene. A gene's new-disease prior uses gnomAD constraint.
 3. **Symptom likelihood.**
    - HPO frequencies are shrunk toward 0.6 and carried up the ontology. A broader annotated term gives partial credit.
    - Multiple causes combine as a noisy-OR, with a per-symptom background rate, so common findings like developmental delay count as weak evidence.
    - Answers are noisy: 15% false "no" and 2% false "yes".
 4. **Age.** A "no" is weighted by the chance the feature would have started by the patient's age, so a missing late-onset feature in a toddler barely counts. Medical history gives the onset age and past problems.
-5. **Next question.** Among symptoms where the leading explanations disagree, it picks the one with the highest expected information gain, discounted by the chance of a "don't know". By default it asks the cheapest question within 40% of the best gain (`cost_slack`). That halves the effort, at a small cost for patients with two or three causes.
+5. **Next question.** Among symptoms where the leading explanations disagree, it picks the one with the highest expected information gain, discounted by the chance of a "don't know". By default it asks the cheapest question within 40% of the best gain (`cost_slack`). That halves the effort, at a small cost for patients with two or three causes. Once confident, the benchmark's question loop also asks up to four open questions ("anything else?", `open_questions`), each revealing one more finding from the patient's record. On fresh dev patients this raised the exact two-cause diagnosis from 24% to 39%, with single-cause accuracy unchanged (Experiment 14 in `PREREGISTRATION.md`). The website asks the same "Anything else?" step before it stops. The open questions are also asked when no gene has reached 50% after five questions (`open_when_unnamed`).
 6. **Confidence** is measured on the set of genes, because the gene is what a lab confirms. It stops at 90%, and a fitted table estimates how many more questions are likely needed.
-7. **New diseases.** The profile of a "new disease in this gene" comes from matched patients with variants in the same gene, as GeneMatcher would provide, plus mouse knockout and tissue data.
+7. **New diseases.** The profile of a "new disease in this gene" comes from matched patients with variants in the same gene, as GeneMatcher would provide, plus mouse knockout and tissue data. A matched patient with only a close parent of a symptom counts for 0.8 per ontology step (`matchmaker_beta`). Together with asking "anything else?" while no gene is named, this raised the exact diagnosis of fresh dev patients whose gene's diseases were hidden from 36% to 57% (Experiment 16 in `PREREGISTRATION.md`). Single-cause accuracy did not fall. The cost: more "new disease" labels on patients whose disease is known.
 
 Every tunable number is in [`twentygenes/config.py`](twentygenes/config.py), with notes on what was tried.
 
@@ -113,6 +113,7 @@ The cases are split **by gene** into `dev` and `test`. Tuning uses only `dev`. T
 ```powershell
 # simulated patients with 1-3 causes or a hidden gene (quick, but its answers come from the same annotations: optimistic)
 py scripts/run_benchmark.py --n 300 --dual 0.25 --triple 0.15 --holdout 0.1 --split dev --max-q 15 --workers 2 --out results/multi.csv
+# add --expansion 0.3 for extra patients whose own disease entry is hidden while the gene keeps its others
 py scripts/summarize.py results/multi.csv
 py scripts/multi_score.py results/a.csv results/b.csv           # paired comparison of two runs
 
