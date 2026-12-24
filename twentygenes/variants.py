@@ -25,6 +25,9 @@ import threading
 from bisect import bisect_right
 from dataclasses import dataclass, field
 
+from .config import Config
+from .family import (UNLISTED, cis_by_parents, dominant_factor, family_check, origin_text, parent_state,
+                     recessive_factor)
 from .genotype import GeneCall
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -153,6 +156,7 @@ class Variant:
     pop_af: dict = field(default_factory=dict)   # population code ('all', 'max', 'afr', ...) -> AF
     cadd: float | None = None
     revel: float | None = None
+    parents: tuple | None = None  # (mother's, father's) state for this variant; see twentygenes/family.py
 
 
 # ----------------------------------------------------------------------------- VCF reading
@@ -204,16 +208,25 @@ def _vep_alleles(ref, alts):
     return list(alts)
 
 
-def read_vcf(path_or_text, sample=None) -> list:
+def _sample_index(samples, sample):
+    if isinstance(sample, int):
+        return sample
+    if sample not in samples:
+        raise ValueError(f"sample {sample!r} not in VCF (samples: {', '.join(samples[:10])})")
+    return samples.index(sample)
+
+
+def read_vcf(path_or_text, sample=None, mother=None, father=None, any_filter=False) -> list:
     """Read a VCF (path to .vcf/.vcf.gz, or the file's text/bytes) into Variant records, one per
-    ALT allele the sample carries. sample: name or 0-based index (default: first sample).
+    ALT allele the sample carries. sample: name or 0-based index (default: first sample). mother / father:
+    the parents' samples in the same file (fills Variant.parents). any_filter: keep filtered records too.
 
     Skipped: FILTER other than PASS/'.', symbolic ALTs (<DEL>, breakends, '*'), no-calls and alleles
     the sample does not carry. No FORMAT/GT (e.g. an annotated sites-only file) -> treated as het."""
     info_defs, csq_fields, ann_fields = {}, [], []
     samples, s_idx = [], None
     out = []
-    meta = {"info": info_defs, "csq_fields": csq_fields, "ann_fields": ann_fields}
+    meta = {"any_filter": any_filter, "info": info_defs, "csq_fields": csq_fields, "ann_fields": ann_fields}
     fh = _open_lines(path_or_text)
     try:
         for line in fh:
@@ -233,14 +246,11 @@ def read_vcf(path_or_text, sample=None) -> list:
                 cols = line.lstrip("#").rstrip("\n\r").split("\t")
                 samples = cols[9:]
                 if samples:
-                    if sample is None:
-                        s_idx = 0
-                    elif isinstance(sample, int):
-                        s_idx = sample
-                    elif sample in samples:
-                        s_idx = samples.index(sample)
-                    else:
-                        raise ValueError(f"sample {sample!r} not in VCF (samples: {', '.join(samples[:10])})")
+                    s_idx = 0 if sample is None else _sample_index(samples, sample)
+                    if mother is not None or father is not None:
+                        meta["parents"] = tuple(None if p is None else _sample_index(samples, p) for p in (mother, father))
+                        if s_idx in meta["parents"] or meta["parents"][0] == meta["parents"][1]:
+                            raise ValueError("the child, mother and father must be different samples")
                 meta["samples"] = samples
                 meta["sample"] = samples[s_idx] if samples else None
                 meta["af_is_population"] = _af_is_population(info_defs)
@@ -253,6 +263,19 @@ def read_vcf(path_or_text, sample=None) -> list:
     finally:
         fh.close()
     return out
+
+
+def attach_parents(variants, mother=None, father=None):
+    """Fill Variant.parents from the parents' own VCFs (path, text or bytes; None = not available). A variant that
+    isn't in a parent's file counts as "not listed", never as shown to be absent."""
+    seen = []
+    for source in (mother, father):
+        seen.append(None if source is None else {(v.chrom, v.pos, v.ref, v.alt): 1 if v.zygosity == "het" else 2
+                                                 for v in read_vcf(source, any_filter=True)})
+    for v in variants:
+        key = (v.chrom, v.pos, v.ref, v.alt)
+        v.parents = tuple(None if s is None else s.get(key, UNLISTED) for s in seen)
+    return variants
 
 
 def _af_is_population(info_defs):
@@ -268,7 +291,7 @@ def _parse_record(f, s_idx, meta):
     if len(f) < 8:
         return []
     filt = f[6]
-    if filt not in ("PASS", ".", ""):
+    if filt not in ("PASS", ".", "") and not meta["any_filter"]:
         return []
     chrom, pos, ref = norm_chrom(f[0]), int(f[1]), f[3].upper()
     alts = f[4].split(",")
@@ -331,6 +354,9 @@ def _parse_record(f, s_idx, meta):
                 info[key] = val
         p, r, a = _trim(pos, ref, alt)
         v = Variant(chrom, p, r, a, gt or "", zyg, info, id=f[2], phase=phase, phase_set=ps, meta=meta)
+        if meta.get("parents"):
+            v.parents = tuple(None if i is None or len(f) <= 9 + i else
+                              parent_state(dict(zip(f[8].split(":"), f[9 + i].split(":"))), k) for i in meta["parents"])
         if meta["csq_fields"] and isinstance(raw_info.get("CSQ"), str):
             v.csq = _entries(raw_info["CSQ"], meta["csq_fields"], "Allele", vep_alleles[k - 1], k, n_alt, alt)
         if meta["ann_fields"] and isinstance(raw_info.get("ANN"), str):
@@ -377,10 +403,6 @@ class VariantDB:
                                      "scripts/build_variant_db.py): ClinVar evidence skipped")
         return self._con
 
-    @property
-    def has_clinvar(self) -> bool:
-        return self._connect() is not None
-
     def clinvar(self, chrom, pos, ref, alt):
         """-> dict(sig, stars, af, clinvar_id, hgvs, gene, mc) or None."""
         con = self._connect()
@@ -417,10 +439,6 @@ class VariantDB:
                         if key in wanted and (key not in out or (row[4] or 0) > (out[key]["stars"] or 0)):
                             out[key] = dict(zip(cols, row[3:]))
         return out
-
-    def clinvar_release(self):
-        con = self._connect()
-        return con.execute("PRAGMA user_version").fetchone()[0] if con else None
 
     # genes
     def _load_genes(self):
@@ -829,7 +847,33 @@ def _cis(a: Variant, b: Variant):
             and a.phase_set == b.phase_set)
 
 
-def gene_calls(variants, ancestry="unknown", sex=None, consanguineous=False, min_score=0.05, max_genes=500):
+def _hits(items, cis):
+    """(zygosity, score, the variants that count) of one gene. items: [(score, evidence, Variant)], best first."""
+    best_s, _, best = items[0]
+    if best.zygosity in ("hemi", "hom"):
+        return best.zygosity, best_s, [best]
+    hets = [t for t in items if t[2].zygosity == "het"]
+    second = next((t for t in hets[1:] if not cis(hets[0][2], t[2])), None)
+    # A weak second hit shouldn't hide a strong single (dominant) hit: call it comphet
+    # only when the second variant is itself plausible (>= 0.3, or >= half the best).
+    if second and second[0] >= min(0.3, 0.5 * best_s):
+        return "comphet", second[0], [hets[0][2], second[2]]
+    return "het", best_s, [best]
+
+
+def _with_parents(items, status, cfg, boost):
+    """GeneCall.family: the gene's call once the parents' DNA is known, or None if it says nothing."""
+    if not any(v.parents and v.parents != (None, None) for _, _, v in items):
+        return None
+    zyg, score, used = _hits(items, lambda a, b: _cis(a, b) or cis_by_parents(a, b))
+    score = boost(zyg, score)
+    # as a dominant cause any one variant is enough: the best after its origin counts
+    dom = max(s * dominant_factor(v, status, cfg) for s, _, v in items) / score
+    return round(score, 4), zyg, dom, recessive_factor(zyg, used, status, cfg)
+
+
+def gene_calls(variants, ancestry="unknown", sex=None, consanguineous=False, min_score=0.05, max_genes=500,
+               parents=None, cfg=None):
     """Annotated variants -> (list[GeneCall] best first, details).
 
     One GeneCall per gene, from its qualifying variants (score >= min_score):
@@ -842,11 +886,16 @@ def gene_calls(variants, ancestry="unknown", sex=None, consanguineous=False, min
     consanguineous=True: parents share ancestry, so a homozygous recessive cause is more likely;
     hom calls get score = 1 - (1 - score) * 0.7 (e.g. 0.5 -> 0.65).
 
+    parents: (mother's, father's) health, each healthy | affected | unknown. With Variant.parents filled, every
+    call also gets .family (what the parents' DNA makes of it), and genes are kept by that.
+
     details: {gene: [ {chrom, pos, ref, alt, hgvs, hgvsc, hgvsp, gt, zygosity, consequence, location,
                        clinvar_sig, clinvar_stars, clinvar_id, clinvar_url, af, af_population,
                        af_population_label, cadd, revel, score, evidence}, ... ]}  best variant first.
     Only the top max_genes genes are kept."""
     apply_sex(variants, sex)
+    cfg = cfg or Config()
+    boost = lambda z, s: 1 - (1 - s) * 0.7 if consanguineous and z == "hom" else s  # noqa: E731
     by_gene = {}
     for v in variants:
         if not v.gene:
@@ -857,27 +906,14 @@ def gene_calls(variants, ancestry="unknown", sex=None, consanguineous=False, min
     calls, details = [], {}
     for gene, items in by_gene.items():
         items.sort(key=lambda t: -t[0])
-        best_s, _, best = items[0]
-        hets = [t for t in items if t[2].zygosity == "het"]
-        if best.zygosity == "hemi":
-            zyg, score = "hemi", best_s
-        elif best.zygosity == "hom":
-            zyg, score = "hom", best_s
-        elif len(hets) >= 2 and any(not _cis(hets[0][2], t[2]) for t in hets[1:]):
-            second = next(t for t in hets[1:] if not _cis(hets[0][2], t[2]))
-            # A weak second hit shouldn't hide a strong single (dominant) hit: call it comphet
-            # only when the second variant is itself plausible (>= 0.3, or >= half the best).
-            if second[0] >= min(0.3, 0.5 * best_s):
-                zyg, score = "comphet", second[0]
-            else:
-                zyg, score = "het", best_s
-        else:
-            zyg, score = "het", best_s
-        if consanguineous and zyg == "hom":
-            score = 1 - (1 - score) * 0.7
-        calls.append(GeneCall(gene, round(score, 4), zyg))
+        zyg, score, _ = _hits(items, _cis)
+        family = _with_parents(items, parents, cfg, boost) if parents else None
+        calls.append(GeneCall(gene, round(boost(zyg, score), 4), zyg, family=family))
         rows = []
         for s, ev, v in items:
+            origin = origin_text(v, parents) if parents else None
+            if origin:
+                ev = ev + [{"kind": "family", "text": origin[0], "strength": origin[1]}]
             af, pop = pick_af(v, ancestry)
             rows.append({"chrom": v.chrom, "pos": v.pos, "ref": v.ref, "alt": v.alt, "hgvs": v.hgvs,
                          "hgvsc": v.hgvsc, "hgvsp": v.hgvsp, "gt": v.gt, "zygosity": v.zygosity,
@@ -888,18 +924,40 @@ def gene_calls(variants, ancestry="unknown", sex=None, consanguineous=False, min
                          "cadd": v.cadd, "revel": v.revel, "score": s, "evidence": ev})
         details[gene] = rows
     calls.sort(key=lambda c: -c.score)
-    calls = calls[:max_genes]
+    if len(calls) > max_genes:
+        calls = sorted(sorted(calls, key=lambda c: -kept_by(c))[:max_genes], key=lambda c: -c.score)
     keep = {c.symbol for c in calls}
     return calls, {g: d for g, d in details.items() if g in keep}
 
 
+def kept_by(call):
+    """What decides whether a gene makes the list: its score, times its better factor with parents' DNA."""
+    return call.family[0] * max(call.family[2:]) if call.family else call.score
+
+
 def analyze_vcf(path_or_text, db: VariantDB | None = None, sample=None, ancestry="unknown", sex=None,
-                consanguineous=False, min_score=0.05):
-    """One call for a web server: -> (calls, details, warnings)."""
+                consanguineous=False, min_score=0.05, mother=None, father=None, parents=("healthy", "healthy"),
+                family_file=False, cfg=None):
+    """One call for a web server: -> (calls, details, warnings).
+
+    mother / father: the parents' own VCFs, or with family_file their sample names in this one.
+    parents: each parent's health (healthy | affected | unknown)."""
     db = db if db is not None else VariantDB()
-    variants = read_vcf(path_or_text, sample=sample)
+    if family_file:
+        variants = read_vcf(path_or_text, sample=sample, mother=mother, father=father)
+    else:
+        variants = read_vcf(path_or_text, sample=sample)
+        if mother is not None or father is not None:
+            attach_parents(variants, mother, father)
+    problem = family_check(variants)
+    if problem:
+        for v in variants:
+            v.parents = None
     annotate(variants, db, sex=sex)
-    warnings = list(db.warnings)
+    warnings = ([problem] if problem else []) + list(db.warnings)
+    names = variants[0].meta.get("samples") or [] if variants else []
+    if sample is None and len(names) > 1:
+        warnings.append(f"This file holds {len(names)} samples; the first one ({names[0]}) was read as the patient.")
     if variants and not any(v.pop_af for v in variants):
         warnings.append("This VCF carries no population frequencies (gnomAD); rarity is unknown except for "
                         "ClinVar-listed variants. Annotate it with VEP (--af_gnomade --af_gnomadg) for better results.")
@@ -907,5 +965,5 @@ def analyze_vcf(path_or_text, db: VariantDB | None = None, sample=None, ancestry
         warnings.append("No VEP/SnpEff annotation: protein effects come from gene coordinates only, so missense "
                         "and synonymous changes cannot be told apart (except for ClinVar-listed variants).")
     calls, details = gene_calls(variants, ancestry=ancestry, sex=sex, consanguineous=consanguineous,
-                                min_score=min_score)
+                                min_score=min_score, parents=parents if any(v.parents for v in variants) else None, cfg=cfg)
     return calls, details, warnings

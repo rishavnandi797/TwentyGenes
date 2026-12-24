@@ -120,7 +120,7 @@ def allowed(term: str, onto, age=None, sex=None) -> bool:
 def phrase(term: str, onto, age=None) -> str:
     """The question as it would be put to the patient or a parent."""
     name = onto.name(term) if term in onto else term
-    who = "your child" if age is not None and age < 16 else "you"
-    how = {1: "Has {who} had", 3: "Does a basic test show", 10: "Does a specialist test or scan show",
+    who = "Has your child" if age is not None and age < 16 else "Have you"
+    how = {1: "{who} had", 3: "Does a basic test show", 10: "Does a specialist test or scan show",
            30: "Does a biopsy show"}[cost(term, onto)]
     return f"{how.format(who=who)}: {name.lower()}?"

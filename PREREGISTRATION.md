@@ -466,6 +466,474 @@ Candidates: `breadth_weight` 0.25 / 0.5 / 1.0; `yes_lr_cap` 1.5 / 2.5; recorded 
   - **G3** mean effort at most 1.5× the defaults'
 - **Adoption:** only if C and every guard pass.
 
+## Experiment 18 (added 2026-12-21, before any screen or confirmation run): overlapping findings and rival single causes
+**Why.** Two observations from earlier experiments point at over-counted symptom evidence:
+- With DNA, giving the model all recorded findings (about 10.6) instead of 3 doesn't raise top-1 (30.4 → 30.7). Findings are treated as independent, so several forms of one finding count several times.
+- Half-weight symptoms (`pheno_temperature` 0.5 + `temper_asked`, Experiment 9) helped single-cause patients with DNA but cut the exact two-/three-cause set from 23% to 8%, because a second cause's own evidence was halved too.
+
+**New settings** (off by default; neither uses how many symptoms a disease lists, so paper removal doesn't favour them):
+- `rival_temperature` t: every explanation gives back (1 − t) × the evidence of its best single cause. Rival single causes sit closer together; what a further cause explains beyond the best one keeps full weight.
+- `redundancy_weight` w: each answer's log-ratio is divided by 1 + w × its summed ontology overlap with the other answers of the same kind.
+
+**Candidates** (others at defaults): **R1** `rival_temperature` 0.5; **R2** 0.75; **D1** `redundancy_weight` 1.0; **D2** 0.5; **RD** `rival_temperature` 0.5 + `redundancy_weight` 0.5.
+
+**Steps** (dev only):
+- **S1, screen:** the 200 DNA head-to-head patients (`compare/dna_leakfree`), `scripts/rival_screen.py`. Measure: top-1 change averaged over first visit and all recorded. The candidate with the largest gain advances if the gain is at least +2.0 and neither arm falls by more than 1.0. Otherwise stop.
+- **C, confirm:** the other 155 patients (`compare/dna_leakfree2`), same measure, 95% interval above 0. These patients were already used for `pheno_temperature` in Experiment 8, which acts like R1 on single causes, so for R candidates C isn't independent. The guards on unused patients carry the decision.
+- **Guards, seed 14 (not used before),** 300 patients, `--dual 0.2 --triple 0.1 --holdout 0.3`, 15 questions, vs a defaults run:
+  - **G1** single + hidden exact set: point at least −2.0, upper bound above 0
+  - **G2** two + three causes exact set: point at least −3.0, upper bound above 0
+  - **G3** wrong gene named (single + hidden): point at most +2.0
+  - **G4** mean effort at most 1.2× the defaults'
+- **G5** published-patient benchmark (145, seed 21, 15 questions) vs `x17_bench_h3.csv`: top-1 point at least −2.0, upper bound above 0
+- **Adoption:** only if C and every guard pass.
+
+## Experiment 19 (added 2026-12-21, after Experiment 18, before any run of this version): the softer evidence for ordering only
+**Why.** Experiment 18's RD ordered genes better with DNA but pushed probabilities under the 50% naming line, so exact sets fell. Ordering and naming can be separated.
+
+**Candidate N:** `rerank` "0.5,0.5". The current model decides the questions, confidence and named genes. Named genes stay first; the rest are ordered by a second pass with RD's settings. Exact sets, wrong genes named and effort can't change, by construction.
+
+**Steps** (dev only; both orders come from the same run, ties count against the true gene):
+- **A:** the 355 DNA head-to-head patients, top-1 averaged over first visit and all recorded, 95% interval above 0. These patients already chose RD, so A is necessary but not independent evidence.
+- **C, decisive, fresh draw:** published-patient benchmark with seed 47 (not used before; same genes as seed 21, cases redrawn), gnomAD-shaped decoys (`--exome gnomad --type-scores`), history on, 15 questions. Top-1 averaged over the start and 15 questions: 95% interval above 0.
+- **G1:** same run, top-10 at 15 questions: point at least −2.0.
+- **G2:** seed 15 (not used before), 300 patients as in Experiment 18, all patients: all true genes in the top 5 at 15 questions, point at least −2.0.
+- **Adoption:** only if A, C, G1 and G2 all pass.
+
+## Experiment 20 (added 2026-12-21, before any scoring run): real exomes
+**Why.** Every DNA result so far uses simulated decoy variants. Do they hold with real people's exomes?
+
+**Data** (public, processed locally): 256 exomes of unrelated 1000 Genomes participants, from the case VCFs of Zenodo 22967674 with that set's own inserted variant removed; 1000 Genomes GRCh38 allele counts, minus the person's own alleles (otherwise only the inserted variant would look unseen); gene and consequence from LIRICAL's RefSeq transcripts.
+
+**Part A, main: 355 dev head-to-head patients** (`dna_leakfree`, `dna_leakfree2`), same symptoms and true variants as before, decoys replaced by a sex-matched real exome. No REVEL exists for the real variants, so REVEL is dropped for the true variants too, and real is compared with the simulated exomes without REVEL. ClinVar off. Arms: first visit, all recorded; top-1, ties against the true gene.
+- **A1, do simulated exomes stand in for real ones?** Defaults, real minus simulated, averaged over the arms. "Yes" if the 95% interval lies within ±5 points.
+- **A2, variant type** (`variant_class_weight` 1, `variant_class_bg` auto) vs defaults on real exomes: passes if the averaged gain has a 95% interval above 0 and neither arm falls. A pass makes it a candidate for the website's VCF path; it isn't switched on without a decision.
+- **A3, softer symptoms** (`pheno_temperature` 0.5) vs defaults on real exomes: reported only. Tests whether its gain came from simulated DNA.
+- **A4, LIRICAL** on the same real exomes vs defaults: reported per arm with intervals.
+
+**Part B, recently published patients** (Zenodo 22967674): dev-split genes only, coding variants, their own variants at real positions; all 257 cases' papers removed, and a disease left with no annotation is hidden. Defaults and variant type; first 3 and all recorded findings. About 25 genes with up to 21 patients each, so results are averaged per gene and are descriptive. Test-split genes aren't scored.
+
+**Part C, two real patients** (RLIM, SEPSECS): reported as single cases.
+
+## Experiment 21 (added 2026-12-22, before any scoring run): is variant type safe to switch on?
+**Why.** Experiment 20 passed variant type (`variant_class_weight` 1, `variant_class_bg` auto) on ranking alone, and patients with a missense variant lost 4 to 6 points. Questions, exact sets, hidden genes and "new disease" labels weren't checked.
+
+**Setting:** both question benchmarks with `--exome real`: decoys are a real person's candidate genes (best 500, no REVEL or ClinVar), true variants score what their type scores there (loss-of-function 0.9, missense 0.45, other 0.4). Variant types are learned without the patient's own paper. Defaults vs variant type on the same patients and exomes; 15 questions; dev only. Seeds not used before: 16 and 53.
+
+- **Simulated patients, seed 16:** 390 patients, `--n 300 --dual 0.2 --triple 0.1 --holdout 0.3 --expansion 0.3`.
+- **Published patients, seed 53:** `leakfree_benchmark.py questions`, one patient per gene, own paper removed.
+
+**Lines, all needed** ("point" = change in points):
+- **G1** single + hidden exact set: point at least -2.0, upper bound above 0
+- **G2** two + three causes exact set: point at least -3.0, upper bound above 0
+- **G3** wrong gene named (single + hidden): point at most +2.0
+- **G4** hidden gene exact set: point at least -3.0
+- **G5** "new disease" label on listed diseases: point at most +2.0
+- **G6** expansion exact set: point at least -3.0
+- **G7** mean effort at most 1.2x the defaults'
+- **G8** published patients, top-1 after 15 questions: 95% interval above 0 (the gain survives questions)
+- **G9** published patients with a missense variant, top-1 after 15 questions: point at least -3.0
+
+**Consequence:** if all pass, recommend switching it on for uploaded VCFs. If any fails, it stays off. No re-tuning on these seeds.
+
+## Experiment 22 (added 2026-12-22, before any scoring run): variant type that only boosts
+**Why.** Experiment 21 rejected variant type: the gain after questions wasn't certain, and patients with a missense variant lost. The gain came from loss-of-function variants.
+
+**Change:** `variant_class_boost_only`, off by default. A loss-of-function variant multiplies a disease entry's weight by (P(type | disease) / background)^w, never by less than 1. Missense and other variants keep their weight. Shares are normalised, so a missense patient can still lose ground to a boosted wrong gene.
+
+**S, screen** (Experiment 20's 355 patients, real exomes, no questions; already used, so it only selects): w 1 (`boost`) and w 0.5 (`boost05`). Eligible if the top-1 change averaged over both arms has its 95% interval above 0 and missense patients change by at least -3.0. The eligible one with the larger gain advances. If neither is eligible, stop.
+
+**C, confirm** (setting as in Experiment 21, real exomes, 15 questions, defaults vs the advanced one on the same patients):
+- **Simulated patients, seed 17** (not used before): 390, same make-up as Experiment 21.
+- **Published patients, seeds 57 and 59** (not used before): one patient per gene each, leaving out the patients drawn with seed 53, and for seed 59 also those of seed 57. Two per gene, because 145 patients gave intervals of about 8 points either way. Genes are resampled whole.
+
+**Lines, all needed:** G1 to G9 exactly as in Experiment 21 (G8 and G9 on both published seeds together), plus
+- **G10** expansion patients, wrong gene named: point at most +5.0 (Experiment 21 showed +12.2 for the full version).
+
+**Consequence:** if all pass, recommend switching it on for uploaded VCFs. If any fails, it stays off. No re-tuning on these seeds.
+
+## Experiment 23 (added 2026-12-22, before any scoring run): boost-only variant type with real missense scores
+**Why.** In Experiment 22 missense patients lost 5.1 points to boosted wrong genes, but every true missense variant scored 0.45 and most missense decoys the same, because no missense predictor was available.
+
+**Change to the test, not the model:** `--exome real_am`. Missense variants in the background exomes and the patients' own missense variants are scored by AlphaMissense (hg38 file, Zenodo 10813168) through the conversion the VCF reader already uses for REVEL, 0.1 + 0.8 x score, times rarity. Fixed now, not tuned. Variants AlphaMissense doesn't list keep 0.45. True loss-of-function (0.9) and other variants (0.4) stay as before. New: a patient with two different variants is scored by the second best when that one is plausible, as the VCF reader does.
+
+**Setting:** defaults vs boost only (`variant_class_weight` 1, `auto`, `variant_class_boost_only`) on the same patients; 15 questions; dev only. One candidate, no screen.
+- **Simulated patients, seed 18** (not used before): 390, same make-up as Experiments 21 and 22.
+- **Published patients, seeds 61, 67 and 71** (not used before): one per gene each, leaving out every patient of seeds 53, 57, 59 and of the earlier seeds in this list. Expected about 270 patients in 100 genes. Genes are resampled whole.
+
+**Lines, all needed:** G1 to G10 exactly as in Experiment 22.
+
+**Reported only, not a line:** defaults with AlphaMissense scores vs defaults with the old fixed scores, on the same published patients.
+
+**Consequence:** if all pass, recommend the boost for uploaded VCFs that carry missense scores. If any fails, it stays off and work on variant type stops until real patients with their own exomes are available.
+
+**Known limit:** AlphaMissense wasn't trained on clinical labels, but its scores were calibrated on ClinVar, so some of these patients' variants may have influenced that calibration.
+
+## Experiment 24 (added 2026-12-23, before any scoring run): gene background rate
+**Why.** On Experiment 23's patients the wrong genes that came first were ones healthy people carry candidate variants in about twice as often as the true genes. An exploratory replay of those patients' logged answers (several settings tried, so it only picks this one) gained +3.3 [+1.5, +5.5] top-1 after questions with no patient group losing.
+
+**Change:** `gene_rate_weight`, off by default. A gene's variant score is multiplied by (0.02 / (0.02 + r))^0.5, where r is the share of healthy people with a variant at least as suspicious in the same gene. Both numbers (`gene_rate_eps` 0.02, weight 0.5) are fixed from the replay.
+
+**Separate people** (`--split-people`, both arms): half of the 256 people supply only the rates, the other half only the patients' background genes.
+
+**Setting:** defaults vs gene background on the same patients; real exomes, 15 questions; dev only.
+- **Published patients, seeds 73, 79, 83, 89, 97 and 101** (not used before), AlphaMissense scores (`real_am`): one per gene each, leaving out every patient of seeds 53, 57, 59, 61, 67, 71 and of the earlier seeds in this list. Expected about 375 patients in 72 genes. Genes are resampled whole.
+- **The first three of those seeds again with fixed scores** (`real`), for uploaded files that carry no missense scores.
+- **Simulated patients, seed 19** (not used before), AlphaMissense scores: 390, same make-up as Experiment 23.
+
+**Lines, all needed** (published patients, AlphaMissense scores unless stated):
+- **P1** top-1 before questions: 95% interval above 0
+- **P2** top-1, mean of before and after questions: interval above 0 (questions differ between the arms, which makes the after-questions figure alone noisy)
+- **P3** top-1 after questions: point at least 0.0
+- **P4** wrong gene named: point at most +2.0
+- **P5** loss-of-function patients and **P6** missense patients, top-1 after questions: point at least -3.0 each
+- **P7** other variants (a small group), mean of before and after: point at least -5.0
+- **P8** fixed scores, mean of before and after: point at least 0.0
+- **G1 to G7 and G10** on the simulated patients, exactly as in Experiment 23
+
+**Consequence:** if all pass, recommend switching it on for uploaded VCFs. If any fails, it stays off. No re-tuning on these seeds.
+
+**Known limit:** the rates and the background genes come from different people of the same project (1000 Genomes), sequenced and processed alike. Another laboratory's files may fit the rates less well.
+
+## Experiment 25 (added 2026-12-23, before any scoring run): gene background for the ranking only
+**Why.** In Experiment 24 the gene background rate improved the ranking when the questions were held the same, but it also changed which questions were asked, and the gain disappeared. On default's questions it gained +3.4 [+1.4, +5.6] top-1 after questions. That was found after the fact, so it needs unused patients.
+
+**Change:** `gene_rate_rank_only`, off by default. Two beliefs share the same answers. The one with the original scores chooses the questions, exactly as today; the one with the lowered scores (`gene_rate_weight` 0.5, `gene_rate_eps` 0.02, unchanged) ranks and names the genes. One run logs both rankings, so the questions, the answers and the effort are identical in both arms. Checked before this entry on 6 published and 5 simulated patients: the default ranking equals a plain run exactly.
+
+**Setting:** default ranking vs gene background ranking; real exomes, `--split-people`, 15 questions, dev only.
+- **Published patients, seeds 103, 107, 109, 113, 127, 131, 137 and 139** (not used before), AlphaMissense scores: one per gene each, leaving out every patient of seeds 53 to 101 and of the earlier seeds in this list. Expected about 350 to 400. Genes are resampled whole.
+- **The first three of those seeds again with fixed scores.**
+- **Simulated patients, seed 23** (not used before), AlphaMissense scores: 390, same make-up as Experiment 24.
+
+**Lines, all needed** (published patients, AlphaMissense scores unless stated):
+- **R1** top-1 after questions: 95% interval above 0
+- **R2** top-1 before questions: point at least 0.0 (already shown in Experiment 24)
+- **R3** exact set after questions: point at least 0.0
+- **R4** wrong gene named: point at most +2.0
+- **R5** loss-of-function and **R6** missense patients, top-1 after questions: point at least -3.0 each
+- **R7** other variants (a small group), top-1 after questions: point at least -5.0
+- **R8** fixed scores, top-1 after questions: point at least 0.0
+- **G1 to G6 and G10** on the simulated patients, exactly as in Experiment 23. G7 (effort) can't differ and is dropped.
+
+**Consequence:** if all pass, recommend switching it on for uploaded VCFs. If any fails, it stays off, and work on the gene background rate stops until real patients with their own exomes are available.
+
+**Known limits:** the patients are new, but most of their genes also appeared in Experiment 24. All healthy people come from 1000 Genomes.
+
+## Experiment 26 (added 2026-12-23, before any scoring run): a softer "no" for the ranking only
+**Why.** On Experiment 25's published patients, "no" answers pushed the true gene down after questions. Replaying the logged answers with a higher assumed chance of a mistaken "no" (0.3 instead of 0.15) gained +5.5 [+2.3, +8.8] top-1, with +0.3 wrong genes named and no clear change on 195 simulated patients. Three values were tried on used patients (0.3, 0.5, 0.7), so this needs unused ones.
+
+**Change:** `rank_false_negative`, off by default. 0.3 for the belief that ranks and names genes. The questions are still chosen with the original scores and noise.
+
+**Setting:** gene background ranking (Experiment 25, what the website uses for uploaded VCFs) vs the same with the softer "no". Same questions, answers and effort in both arms, logged in one run. Real exomes, `--split-people`, 15 questions, dev only. Checked before this entry on 5 published and 5 simulated patients: the default and gene background rankings equal the logged runs exactly.
+- **Published patients, seeds 149, 151, 157, 163, 167, 173, 179, 181, 191, 193, 197 and 199** (not used before), AlphaMissense scores: one per gene each, leaving out every patient of seeds 53 to 139 and of the earlier seeds in this list. Expected about 340, in 34 genes. Genes are resampled whole.
+- **The first three of those seeds again with fixed scores.**
+- **Simulated patients, seed 29** (not used before), AlphaMissense scores: 390, same make-up as Experiment 25.
+
+**Lines, all needed** (after questions; published patients, AlphaMissense scores unless stated):
+- **N1** top-1: 95% interval above 0
+- **N2** exact set: point at least 0.0
+- **N3** wrong gene named: point at most +2.0
+- **N4** loss-of-function and **N5** missense patients, top-1: point at least -3.0 each
+- **N6** other variants (a small group), top-1: point at least -5.0
+- **N7** fixed scores, top-1: point at least 0.0
+- **G1 to G6 and G10** on the simulated patients, exactly as in Experiment 23
+
+**Consequence:** if all pass, recommend 0.3 for the ranking of uploaded VCFs. If any fails, it stays at 0.15. No re-tuning on these seeds.
+
+**Known limits:** only 34 genes still have unused patients, and all of them appeared in earlier experiments. Published patients' answers come mostly from other patients with the same disease, so how often a real "no" is mistaken stays unknown.
+
+## Experiment 27 (added 2026-12-23, before any scoring run on these seeds): parents' DNA
+**Change:** with the parents' DNA, every gene gets one factor for dominant and one for recessive diseases (`twentygenes/family.py`, `parent_*` in `Config`), and two variants from the same parent no longer count as hitting both copies. The factors are likelihood ratios set from published family studies, not fitted to patients: 0.15 for a single copy a healthy parent also has, 10 for one shown to be absent in both. Used for ranking and naming only.
+
+**Families:** 116 children made from pairs of real people (the 1000 Genomes half kept for candidate genes, same continental ancestry), a boy and a girl per couple. Each gets one random copy of every gene from each parent and about one new coding mutation, and 1% of the parents' variants are hidden, which leaves about 10 apparently new genes per child. The published patient's variant is added: two-copy causes come from two healthy carriers, single-copy causes are new in 75%, from a healthy parent in 15% and from a parent with the same illness in 10%.
+
+**Exploratory run already seen** (50 patients, seed 103; excluded below): top-1 after questions +14.0 [+4.0, +26.0]. Letting the parents' DNA also choose the questions made no clear difference (+4.0 [-6.0, +14.0]), so it only ranks.
+
+**Setting:** the website's ranking of the child's file alone (gene background, softer "no") vs the same with the parents. Same questions and answers in both arms, one run. AlphaMissense scores, `--split-people`, 15 questions, dev only.
+- **Published patients, seeds 211 and 223** (not used before): one per gene each, about 290 in about 145 genes. Patients may have appeared in Experiments 21 to 26, because nothing here was fitted to patients. Genes are resampled whole.
+- **Harsh version, seed 227:** single-copy causes are new in only 40%, from a healthy parent in 35%, from an ill parent in 25%.
+- **Simulated patients, seed 31** (not used before): 390, same make-up as Experiment 26.
+
+**Lines, all needed** (after questions; published patients unless stated):
+- **F1** top-1 and **F2** exact set: 95% interval above 0
+- **F3** wrong gene named: point at most +2.0
+- **F4** loss-of-function and **F5** missense patients, top-1: point at least -3.0 each; **F6** other variants: at least -5.0
+- **F7** patients whose cause hits both copies (or a boy's X), top-1: point at least -3.0
+- **F8** harsh version, top-1: point at least 0.0; **F9** harsh version, wrong gene named: point at most +2.0
+- **G1 to G6 and G10** on the simulated patients, exactly as in Experiment 23
+
+Reported, not a line: patients whose single-copy cause came from a healthy parent. They are expected to lose.
+
+**Consequence:** if all pass, keep the parents' files on the website, labelled as tested on made-up families. If any fails, the upload is taken off the page.
+
+**Known limits:** the families are made, not real. The assumed origins resemble the studies the factors come from, so the main result shows what the feature does if those studies hold; the harsh version tests how much depends on that. The genotypes are not phased, so which variants share a copy is random. Real sequencing misses variants unevenly. Every family has both parents sequenced and their health known. Real families are needed before stronger claims.
+
+## Experiment 20 deviations (logged 2026-12-21, before the full scoring run)
+- The 1000 Genomes sites file has no count for about 75,000 of the 490,667 variants, many of them common, so they looked unseen. Those are now counted across the case exomes themselves (inserted variants left out, the person's own alleles removed as before). Found by checking how many variants per person looked unseen, after a three-patient trial run whose top-1 results were all 0 in every variant.
+- The RefSeq transcript file lacks 361 of the 4,808 disease genes (PTCH1, RPS6KC1, ARID2...). Where it finds no protein-coding gene, LIRICAL's Ensembl file is used, and outdated gene symbols are updated by position.
+- Added, reported only: **A5, no cap.** Without REVEL a real exome usually gives more candidate genes than the 500 the VCF reader keeps, so the true gene can be cut. "No cap" keeps them all.
+- A4 runs LIRICAL twice, logged before any LIRICAL run: missense variants at 0.6 (its usual value when no predictor score exists, which falls below its 0.8 cut-off for a damaging variant) and at 0.85 (all missense counted). Both are reported; the comparison uses LIRICAL's better one.
+
+## Experiment 27 results (2026-12-23, dev)
+The website's ranking of the child's file alone → the same with the parents' DNA, same questions and answers, made-up families. 253 published patients in 136 genes (seeds 211 and 223), 106 in the harsh version (seed 227), 390 simulated (seed 31). No patient appears twice or in the exploratory run.
+
+| Line | Result | Verdict |
+|---|---|---|
+| F1 top-1 after questions, interval above 0 | 49.8 → 68.0, +18.2 [+13.0, +23.7] | pass |
+| F2 exact set, interval above 0 | 37.2 → 55.3, +18.2 [+12.8, +23.7] | pass |
+| F3 wrong gene named, at most +2.0 | 40.3 → 32.4, −7.9 [−12.7, −3.3] | pass |
+| F4 loss-of-function, at least −3.0 | +13.4 [+5.2, +21.9] (97 patients) | pass |
+| F5 missense, at least −3.0 | +19.0 [+11.9, +27.0] (126) | pass |
+| F6 other variants, at least −5.0 | +30.0 [+16.7, +43.3] (30) | pass |
+| F7 cause hits both copies or a boy's X, at least −3.0 | 51.1 → 60.4, +9.4 [+3.7, +14.8] (139) | pass |
+| F8 harsh version top-1, at least 0.0 | 50.9 → 64.2, +13.2 [+6.6, +19.8] (106) | pass |
+| F9 harsh version wrong gene, at most +2.0 | 33.0 → 34.0, +0.9 [−5.7, +7.5] | pass |
+| G1 single + hidden exact set | 81.9 → 87.6, +5.7 [+1.4, +10.0] | pass |
+| G2 two + three causes exact set | 54.4 → 61.1, +6.7 [−1.1, +14.4] | pass |
+| G3 wrong gene named (single + hidden), at most +2.0 | 5.7 → 5.7, +0.0 [−3.3, +2.9] | pass |
+| G4 hidden gene exact set | 64.4 → 75.6, +11.1 [+2.2, +20.0] | pass |
+| G5 "new disease" label on listed diseases, at most +2.0 | 2.9 → 4.8, +1.9 [+0.5, +3.8] | pass, barely |
+| G6 expansion exact set | 55.6 → 80.0, +24.4 [+14.4, +34.4] | pass |
+| G10 expansion, wrong gene named, at most +5.0 | 15.6 → 16.7, +1.1 [−5.6, +7.8] | pass |
+
+Reported, not lines:
+
+| Where a single-copy cause came from | Top-1 after questions | Wrong gene named |
+|---|---|---|
+| New mutation (86) | 48.8 → 87.2 | 41.9 → 23.3 |
+| Healthy parent (20) | 40.0 → 35.0 | 65.0 → 75.0 |
+| Healthy parent, harsh version (20) | 60.0 → 60.0 | 25.0 → 40.0 |
+| Parent with the same illness (8) | 62.5 → 75.0 | 37.5 → 37.5 |
+
+- **Causes from a healthy parent lose**, as expected: a wrong gene is named more often. The groups are small.
+- **Questions lower top-1 once the parents are used:** 76.3 before questions, 68.0 after (−8.3 [−13.3, −3.5]). Without the parents it goes 46.2 → 49.8. The parents still help after 15 questions, but less than at the start. Mostly patients whose cause hits both copies (71.2 → 60.4). Cause unknown.
+
+- **Deviation:** 253 published patients in 136 genes, not about 290 in 145, because leaving out used patients and the paper split left fewer eligible genes. No line changed.
+- **Decision:** all 16 lines pass. The parents' files stay on the website, labelled as tested on made-up families.
+- **Limits:** the families are made, and the assumed origins resemble the studies the factors come from. In the harsh version the gain is smaller and wrong genes are not reduced. G2's interval includes 0.
+
+### After Experiment 27: why questions lowered top-1 (2026-12-24, exploratory)
+The simulated answers were wrong too often. When few other patients inform an answer, the formula P(yes) = (had + 0.25) / (had + recorded without it + half of the unmentioned + 0.5) falls back to half a patient with a 50% chance. With one other patient, every symptom that patient isn't recorded as having is still answered "yes" 25% of the time. Patients' own records suggest about 3%. Nearly half of these patients (122 of 253) have one or two others to draw on.
+
+`--answer-prior general` (new; off by default at the time) adds one patient with the symptom's rate among all published patients instead. Same 253 patients as F1 to F7 (seeds 211 and 223):
+
+| 253 published patients, start → after 15 questions | Old answers | Realistic answers |
+|---|---|---|
+| Child's file alone, true gene first | 46.2 → 49.8 | 46.2 → 58.9 |
+| With the parents, true gene first | 76.3 → 68.0 (−8.3 [−13.3, −3.5]) | 76.3 → 74.7 (−1.6 [−5.8, +2.8]) |
+| Gain from the parents after questions | +18.2 [+12.9, +23.8] | +15.8 [+9.7, +21.8] |
+| With the parents, wrong gene named | 32.4 | 17.8 |
+| With the parents, exact set | 55.3 | 64.0 |
+
+- Not a pre-registered test: same patients, and the option was written after seeing the results. Its weight of one patient was chosen beforehand and not tuned.
+- Experiment 27's verdict stands: both rankings always got the same answers. Earlier results also keep their verdicts, but their levels after questions (top-1, wrong gene named) are likely too pessimistic for diseases with few published patients.
+- **Adopted 2026-12-24:** `general` is the default in `leakfree_benchmark.py` and `dna_h2h.py` for every experiment from 28 on. Results logged before this need `--answer-prior half` to be reproduced, and levels after questions must not be compared across the two settings.
+
+## Experiment 26 results (2026-12-23, dev)
+Gene background ranking → the same with the softer "no" (`rank_false_negative` 0.3), same questions and answers, real exomes, AlphaMissense scores, separate healthy people. 342 published patients in 34 genes (seeds 149 to 199), no overlap with seeds 53 to 139; 390 simulated (seed 29). No deviations.
+
+| Line | Result | Verdict |
+|---|---|---|
+| N1 top-1 after questions, interval above 0 | 62.9 → 68.1, +5.3 [+1.6, +9.4] | pass |
+| N2 exact set, at least 0.0 | 49.4 → 54.1, +4.7 [+1.7, +8.2] | pass |
+| N3 wrong gene named, at most +2.0 | 13.5 → 13.7, +0.3 [−0.9, +1.6] | pass |
+| N4 loss-of-function, at least −3.0 | +4.1 [−0.7, +8.3] (146 patients) | pass |
+| N5 missense, at least −3.0 | +2.7 [−1.2, +6.8] (148) | pass |
+| N6 other variants, at least −5.0 | +16.7 [+2.2, +36.8] (48) | pass |
+| N7 fixed scores, at least 0.0 | 58.4 → 62.4, +4.0 [−2.0, +9.9] (101) | pass |
+| G1 single + hidden exact set | 79.5 → 81.9, +2.4 [−0.5, +5.2] | pass |
+| G2 two + three causes exact set | 52.2 → 53.3, +1.1 [+0.0, +3.3] | pass |
+| G3 wrong gene named (single + hidden), at most +2.0 | 7.1 → 7.6, +0.5 [−1.4, +2.9] | pass |
+| G4 hidden gene exact set | 53.3 → 58.9, +5.6 [−1.1, +12.2] | pass |
+| G5 "new disease" label on listed diseases | 3.8 → 3.3, −0.5 | pass |
+| G6 expansion exact set | 62.2 → 62.2 | pass |
+| G10 expansion, wrong gene named | 11.1 → 10.0, −1.1 | pass |
+
+- **Decision:** all 14 lines pass. 0.3 recommended for the ranking of uploaded VCFs. Not switched on yet.
+- **Not a line:** over 15 questions top-1 goes 66.1 → 68.1 with the softer "no", against 66.1 → 62.9 without it and 62.3 → 58.5 with the default ranking.
+- **Limits:** all 34 genes appeared in earlier experiments. Fixed scores, each variant group except "other", and the simulated gains have intervals that reach or include 0: they show no harm, not a proven gain. Published answers come mostly from other patients with the same disease.
+
+## Experiment 25 results (2026-12-23, dev)
+Default ranking → gene background ranking, same questions and answers, real exomes, AlphaMissense scores, separate healthy people. 347 published patients in 54 genes (seeds 103 to 139), no overlap with earlier question runs on real exomes; 390 simulated (seed 23). No deviations.
+
+| Line | Result | Verdict |
+|---|---|---|
+| R1 top-1 after questions, interval above 0 | 50.4 → 53.3, +2.9 [+1.3, +4.7] | pass |
+| R2 top-1 before questions, at least 0.0 | 52.4 → 56.8, +4.3 [+2.0, +6.9] | pass |
+| R3 exact set after questions, at least 0.0 | 37.5 → 40.6, +3.2 [+1.4, +5.3] | pass |
+| R4 wrong gene named, at most +2.0 | 23.6 → 22.8, −0.9 [−2.5, +0.9] | pass |
+| R5 loss-of-function after questions, at least −3.0 | +3.6 [+0.8, +7.0] (137 patients) | pass |
+| R6 missense after questions, at least −3.0 | +1.9 [+0.0, +4.2] (161) | pass |
+| R7 other variants after questions, at least −5.0 | +4.1 [+0.0, +10.3] (49) | pass |
+| R8 fixed scores after questions, at least 0.0 | 44.7 → 48.0, +3.3 [+0.7, +6.3] (150) | pass |
+| G1 single + hidden exact set | 74.8 → 76.7, +1.9 [+0.5, +3.8] | pass |
+| G2 two + three causes exact set | 48.9 → 51.1, +2.2 [+0.0, +5.6] | pass |
+| G3 wrong gene named (single + hidden), at most +2.0 | 8.6 → 9.5, +1.0 [+0.0, +2.4] | pass |
+| G4 hidden gene exact set | 51.1 → 53.3, +2.2 | pass |
+| G5 "new disease" label on listed diseases | 2.9 → 2.9 | pass |
+| G6 expansion exact set | 58.9 → 60.0, +1.1 | pass |
+| G10 expansion, wrong gene named | 14.4 → 14.4 | pass |
+
+- **Decision:** all 15 lines pass. Recommended for uploaded VCFs: `gene_rate_weight` 0.5 with `gene_rate_rank_only`. Defaults stay unchanged until that is decided and the website can use it.
+- **Limits:** all 54 genes also appeared in Experiment 24, so the patients are new but the genes are not. The healthy people all come from 1000 Genomes, and the published patients' variants were placed in other people's exomes.
+- **Questions still don't raise top-1 with AlphaMissense scores** (not a line): 52.4 → 50.4 by default and 56.8 → 53.3 with the gene background ranking, over 15 questions.
+
+## Experiment 24 results (2026-12-23, dev)
+Defaults → gene background, real exomes, AlphaMissense scores, separate healthy people, 15 questions. 378 published patients in 72 genes (seeds 73 to 101), none used in the earlier real-exome question runs (seeds 53 to 71); 390 simulated (seed 19). No deviations.
+
+| Line | Result | Verdict |
+|---|---|---|
+| P1 top-1 before questions, interval above 0 | 51.9 → 56.6, +4.8 [+2.2, +7.7] | pass |
+| P2 mean of before and after, interval above 0 | 52.1 → 54.2, +2.1 [−0.8, +5.1] | **FAIL** |
+| P3 top-1 after questions, at least 0.0 | 52.4 → 51.9, −0.5 [−5.5, +4.2] | **FAIL** |
+| P4 wrong gene named, at most +2.0 | 26.2 → 28.6, +2.4 [−2.2, +7.0] | **FAIL** |
+| P5 loss-of-function after questions, at least −3.0 | −0.7 [−8.2, +7.1] (136 patients) | pass |
+| P6 missense after questions, at least −3.0 | −1.0 [−8.5, +6.1] (191) | pass |
+| P7 other variants, mean of before and after, at least −5.0 | +4.9 [−2.9, +12.5] (51) | pass |
+| P8 fixed scores, mean of before and after, at least 0.0 | +4.0 [+0.2, +7.8] (202) | pass |
+| G1 single + hidden exact set | 79.0 → 86.2, +7.1 [+3.3, +11.4] | pass |
+| G2 two + three causes exact set | 46.7 → 51.1, +4.4 [−4.4, +13.3] | pass |
+| G3 wrong gene named (single + hidden) | 5.7 → 4.3, −1.4 | pass |
+| G4 hidden gene exact set | 55.6 → 70.0, +14.4 [+5.6, +23.3] | pass |
+| G5 "new disease" label on listed diseases | 2.4 → 2.9, +0.5 | pass |
+| G6 expansion exact set | 50.0 → 51.1, +1.1 | pass |
+| G7 mean effort | 17.0 → 17.5 (1.03x) | pass |
+| G10 expansion, wrong gene named, at most +5.0 | 12.2 → 15.6, +3.3 [−3.3, +10.0] | pass |
+
+- **Decision:** three lines fail, so `gene_rate_weight` stays 0. No re-tuning on these seeds.
+- **After the fact (not a line):** each arm's logged questions were scored both ways; the replay reproduces all 756 logged results. Top-1 after questions:
+
+| Published, after questions | Default's questions | Gene background's questions |
+|---|---|---|
+| Default scoring | 52.4 | 50.3 |
+| Gene background scoring | **55.8** | 51.9 |
+
+- With the questions held the same, the scoring gains +2.5 [+0.9, +4.1] on average, and +3.4 [+1.4, +5.6] on default's questions (wrong gene named +0.0 [−1.8, +1.6]). The questions it leads to do no better and perhaps worse: −3.0 [−7.9, +1.7], not certain. Only 32% of questions are the same in both arms.
+- **Questions add little here:** default top-1 goes 51.9 → 52.4 over 15 questions with AlphaMissense scores, against 37.6 → 51.0 with fixed scores (the 202 patients of the first three seeds).
+- Using the gene background for the ranking but not for choosing questions is a new idea picked from these patients. It needs its own lines and unused patients.
+
+## Experiment 23 results (2026-12-22, dev)
+Defaults → boost only, real exomes, AlphaMissense scores, 15 questions. Simulated patients: seed 18, 390. Published patients: seeds 61, 67 and 71, 269 in 100 genes, none used in Experiments 21 or 22.
+
+| Line | Result | Verdict |
+|---|---|---|
+| G1 single + hidden exact set | 73.8 → 74.3, +0.5 [−3.3, +4.3] | pass |
+| G2 two + three causes exact set | 41.1 → 51.1, +10.0 [+0.0, +21.1] | pass |
+| G3 wrong gene named (single + hidden) | 9.5 → 10.5, +1.0 | pass |
+| G4 hidden gene exact set | 45.6 → 44.4, −1.1 [−10.0, +7.8] | pass |
+| G5 "new disease" label on listed diseases | 1.4 → 2.4, +1.0 | pass |
+| G6 expansion exact set | 52.2 → 52.2, +0.0 | pass |
+| G7 mean effort | 16.8 → 18.0 (1.07x) | pass |
+| G8 published, top-1 after questions, interval above 0 | 53.5 → 57.2, +3.7 [−1.5, +9.2] | **FAIL** |
+| G9 published missense patients, at least −3.0 | 54.5 → 50.0, −4.5 [−10.9, +1.6] (134 patients) | **FAIL** |
+| G10 expansion, wrong gene named, at most +5.0 | 14.4 → 15.6, +1.1 [−6.7, +8.9] | pass |
+
+- **Decision:** two lines fail, so the boost stays off. As set beforehand, work on variant type stops until real patients with their own exomes are available.
+- **Same trade as before:** loss-of-function patients gain +16.3 [+7.5, +25.5] after questions (104), missense patients lose. Before questions the overall gain is +7.1 [+2.9, +11.4], with missense −4.5 [−8.6, −0.7].
+- **AlphaMissense alone, boost off** (reported only, same published patients): top-1 before questions 43.9 → 50.9, +7.1 [+3.4, +10.9], missense patients +9.0 [+3.4, +15.0]. After questions 49.8 → 53.5, +3.7 [−1.5, +9.2], not certain. Exact set +0.7, wrong gene named +2.2 [−3.6, +8.3]. This comparison also includes the new compound-heterozygous scoring rule.
+- **Coverage:** 99% of the published patients' own missense variants have a score (median 0.96); 110,705 of 119,219 overall.
+- **Limits:** AlphaMissense was calibrated on ClinVar, so its gain may be flattered. Loss-of-function and other true variants still have fixed scores.
+
+## Experiment 22 results (2026-12-22, dev)
+**Screen** (355 patients, real exomes, top-1 change averaged over both arms):
+
+| | All | Loss-of-function (156) | Missense (160) | Other (36) |
+|---|---|---|---|---|
+| Full version (reference) | +6.9 [+3.8, +10.1] | +18.6 | −5.0 | +9.7 |
+| **Boost only, w 1** | **+5.8 [+3.4, +8.3]** | +16.0 | −1.6 | −5.6 |
+| Boost only, w 0.5 | +3.7 [+2.0, +5.5] | +9.3 | −0.6 | −1.4 |
+
+Both were eligible; w 1 had the larger gain and advanced.
+
+**Confirm** (defaults → boost only; 390 simulated patients, seed 17; 230 new published patients, seeds 57 and 59):
+
+| Line | Result | Verdict |
+|---|---|---|
+| G1 single + hidden exact set | 72.9 → 76.2, +3.3 [−1.4, +8.6] | pass |
+| G2 two + three causes exact set | 38.9 → 45.6, +6.7 [−3.3, +16.7] | pass |
+| G3 wrong gene named (single + hidden) | 8.1 → 9.0, +1.0 | pass |
+| G4 hidden gene exact set | 44.4 → 52.2, +7.8 [−1.1, +16.7] | pass |
+| G5 "new disease" label on listed diseases | 3.3 → 1.9, −1.4 | pass |
+| G6 expansion exact set | 58.9 → 60.0, +1.1 | pass |
+| G7 mean effort | 16.8 → 17.4 (1.04x) | pass |
+| G8 published, top-1 after questions, interval above 0 | 39.1 → 47.4, +8.3 [+2.3, +14.1] | pass |
+| G9 published missense patients, at least −3.0 | 39.0 → 33.9, −5.1 [−11.3, +0.8] (118 patients) | **FAIL** |
+| G10 expansion, wrong gene named, at most +5.0 | 12.2 → 18.9, +6.7 [−1.1, +15.6] | **FAIL** |
+
+- **Decision:** two lines fail, so `variant_class_boost_only` and `variant_class_weight` stay off. No re-tuning on these seeds.
+- **The overall gain after questions is now clear** on fresh patients (+8.3), and loss-of-function patients gain +27.5 [+18.1, +37.3] (80).
+- **Missense patients still lose** (before questions −7.6 [−12.4, −3.4]) although nothing lowers their gene directly: wrong genes with a loss-of-function variant move ahead of it. Overall, wrong genes named on published patients didn't fall (39.1 → 40.4).
+- **Limits:** without REVEL, every true missense variant scores 0.45 and every loss-of-function one 0.9. Whether real missense scores would shrink the loss is untested.
+- **Patients:** 230 rather than 290, because genes with no unused patient drop out (122 for seed 57, 108 for seed 59). None overlap with each other or with seed 53.
+
+## Experiment 21 results (2026-12-22, dev)
+Defaults → variant type (`variant_class_weight` 1, `auto`), real exomes, 15 questions. Simulated patients: seed 16, 390. Published patients: seed 53, 145 (one per gene).
+
+| Line | Result | Verdict |
+|---|---|---|
+| G1 single + hidden exact set | 71.9 → 76.2, +4.3 [−0.5, +9.0] | pass |
+| G2 two + three causes exact set | 35.6 → 45.6, +10.0 [+0.0, +20.0] | pass |
+| G3 wrong gene named (single + hidden) | 9.0 → 9.5, +0.5 | pass |
+| G4 hidden gene exact set | 45.6 → 51.1, +5.6 [−4.4, +15.6] | pass |
+| G5 "new disease" label on listed diseases | 2.9 → 1.4, −1.4 | pass |
+| G6 expansion exact set | 47.8 → 50.0, +2.2 [−6.7, +11.1] | pass |
+| G7 mean effort | 17.3 → 18.2 (1.05x) | pass |
+| G8 published, top-1 after questions, interval above 0 | 43.4 → 50.3, +6.9 [−1.4, +15.2] | **FAIL** |
+| G9 published missense patients, top-1 after questions, at least −3.0 | 43.7 → 39.4, −4.2 [−14.1, +5.6] (71 patients) | **FAIL** |
+
+- **Decision:** two lines fail, so variant type stays off. No re-tuning on these seeds.
+- **Before questions** the gain on published patients is large: 36.6 → 55.2, +18.6 [+11.0, +26.9]. After 15 questions, top-1 is 43.4 without variant type and 50.3 with it, so questions lower it when variant type is on (55.2 → 50.3).
+- **By the patient's variant, after questions:** loss-of-function +22.6 [+7.5, +35.8] (53), missense −4.2 (71), other +4.8 (21).
+- **Other published-patient results:** exact set 30.3 → 39.3 (+9.0 [+0.7, +17.2]); wrong gene named 40.0 → 30.3 (−9.7 [−17.2, −2.1]).
+- **Not a pass line, but a cost:** in expansion patients (known gene, own disease unlisted) wrong genes named rose 12.2 → 24.4, +12.2 [+3.3, +22.2].
+- **Limits:** true-variant scores are fixed by type, without REVEL. Simulated patients' answers come from the same knowledge the model uses.
+
+## Experiment 20 results (2026-12-22, dev)
+| Top-1 / top-10 %, 355 patients | Simulated, first visit | Simulated, all recorded | Real, first visit | Real, all recorded |
+|---|---|---|---|---|
+| Defaults | 25.6 / 61.7 | 27.3 / 67.0 | 28.7 / 64.5 | 30.1 / 66.8 |
+| Variant type (auto) | 34.4 / 77.5 | 35.8 / 77.5 | 37.5 / 74.9 | 35.2 / 75.5 |
+| `pheno_temperature` 0.5 | 28.2 / 65.9 | 29.3 / 65.9 | 30.4 / 71.0 | 33.2 / 69.0 |
+| No 500-gene cap | same as defaults | same as defaults | 26.5 / 59.2 | 27.6 / 63.7 |
+| LIRICAL, missense at 0.6 | not run | not run | 16.1 / 32.1 | 14.4 / 30.7 |
+| LIRICAL, missense at 0.85 | not run | not run | 18.6 / 39.7 | 17.5 / 33.8 |
+
+Differences in top-1, averaged over both arms unless stated, with 95% intervals:
+- **A1, not met, narrowly:** real minus simulated +3.0 [+0.4, +5.6]; the line was an interval within ±5. Simulated exomes were slightly harder than real ones, so earlier results weren't flattered by them. Both exomes are alike in make-up: 5-6% loss-of-function, 84-90% missense candidates.
+- **A2, PASS:** variant type +6.9 [+3.8, +10.1]; first visit +8.7 [+4.8, +13.0], all recorded +5.1 [+1.7, +8.5]. By the true variant (first visit / all recorded): loss-of-function 31.8 → 54.1 / 29.9 → 44.6 (157 patients), missense 27.3 → 21.7 / 29.8 → 25.5 (161), other 21.6 → 35.1 / 32.4 → 37.8 (37). The gain comes at a cost for missense patients.
+- **A3:** softer symptoms +2.4 [+0.6, +4.4], close to the +2.3 on simulated exomes.
+- **A4:** defaults minus LIRICAL's better setting: first visit +10.1 [+6.2, +14.1], all recorded +12.7 [+8.7, +16.6]. LIRICAL has no REVEL here, which it normally uses.
+- **A5:** no cap −2.4 [−3.7, −1.3]. The cap drops the true gene in about 1% of patients but removes more wrong genes.
+
+**Part B, recent patients** (146 patients, 24 genes, averaged per gene): defaults top-1 39.0 with three findings, 49.0 with all. Variant type +1.9 [−12.4, +16.5]: too few genes to tell.
+
+**Part C, two real patients:** RLIM ranked 3rd with the first three findings and 4th with all; the published variant was found in the file. SEPSECS was missed: its two variants score 0.45 and 0.3 without annotation scores and fall outside the best 500 genes. Without the cap it ranked 22nd. That patient's symptoms are known only as "pontocerebellar hypoplasia".
+
+**Limits.** The 355 patients' own disease variants are placed in another person's exome. The background people are from 1000 Genomes, which also supplies the frequencies. No REVEL, gnomAD or ClinVar was used, so scores are lower than with a fully annotated VCF. Not checked: questions, exact answer sets, hidden genes and the "new disease" label with variant type on.
+
+**Decision:** variant type is a candidate for the website's VCF path; no default was changed.
+
+## Experiment 19 deviations (2026-12-21)
+- **Seed changed before any scoring run:** C was first written with seed 41, which Experiment 7 had already used. A two-patient smoke test ran with it; the scored run used seed 47.
+
+## Experiment 19 results (2026-12-21, dev)
+- **A** (355 DNA patients): first visit 30.4 → 36.3, all recorded 30.7 → 34.9; mean +5.07 [+3.2, +7.0]. PASS (not independent, as stated).
+- **C** (seed 47, 145 patients): start 39.3 → 38.6 (−0.7 [−5.5, +4.1]), 15 questions 39.3 → 44.1 (+4.8 [+0.7, +9.0]); mean +2.1 [−1.7, +5.9]. **FAIL**
+- **G1** top-10 at 15 questions 81.4 → 84.8 (+3.4). PASS
+- **G2** (seed 15) all true genes in the top 5 at 15 questions 89.0 → 88.0 (−1.0). PASS
+- **Secondary, seed 15:** hidden-gene patients lose top-1: start 62.2 → 41.1 (−21.1 [−30.0, −12.2]), 15 questions 77.8 → 67.8 (−10.0 [−16.7, −4.4]). Single-cause and two-cause top-1 at 15 questions unchanged.
+- **Decision: not adopted.** `rerank` stays off.
+
+## Experiment 18 results (2026-12-21, dev)
+- **S1 (200 patients), mean top-1 gain:** R1 +5.75 [+2.8, +8.8], R2 +2.25 [+0.2, +4.2], D1 −0.50 [−2.2, +1.2], D2 −0.25 [−1.5, +1.0], **RD +6.50 [+3.5, +9.8]**. RD advanced (first visit 30.5 → 36.5, all recorded 32.0 → 39.0).
+- **C (155 patients):** +8.71 [+4.5, +12.9]; first visit 30.3 → 36.8, all recorded 29.0 → 40.0. PASS (not independent, as stated).
+- **G1** single + hidden exact 79.0 → 56.2, −22.9 [−28.6, −17.6]. **FAIL**
+- **G2** two + three causes exact 37.8 → 22.2, −15.6 [−23.3, −7.8]. **FAIL**
+- **G3** wrong gene named 3.8 → 0.5. PASS
+- **G4** effort 17.2 → 16.8. PASS
+- **G5** published-patient top-1 42.1 → 45.5, +3.4 [−4.1, +11.0]. PASS
+- **Decision: not adopted.** The losses are patients with nothing named (single + hidden 17.1 → 43.3), not wrong order: all true genes in the top 5 changed by +0.5 (single + hidden) and −1.1 (two + three causes).
+
 ## Experiment 17 results (2026-12-20, dev)
 - **S1, screen (seed 13), vs a defaults rerun (`x18_s13_default.csv`).** P = share of listed-disease patients (210) whose top gene is labelled "new disease"; defaults 6.7% (single 2.5%, two + three causes 12.2%).
 

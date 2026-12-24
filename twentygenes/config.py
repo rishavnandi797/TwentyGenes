@@ -68,12 +68,30 @@ class Config:
                                     # (loss-of-function / missense / other) is for it, learned from other
                                     # published patients: (P(type | disease) / P(type | background))^w
     variant_class_bg: str = "0.10,0.78,0.12"  # background share of lof,missense,other among rare variants
+    variant_class_boost_only: bool = False  # True: only a loss-of-function variant counts, and only when it raises
+                                    # the entry; missense and other variants keep their weight
     variant_class_prior_n: float = 2.0  # pseudo-patients pulling a disease's type shares toward the
                                     # pathogenic-variant average
+    gene_rate_weight: float = 0.0   # >0: lower a gene's variant score when healthy people often carry an equally
+                                    # suspicious variant in it: score x (eps / (eps + rate))^w (GeneRates)
+    gene_rate_eps: float = 0.02     # rates well below this change little
+    gene_rate_rank_only: bool = False  # True: the lowered scores only rank and name genes; questions are still
+                                    # chosen with the original scores
     matchmaker_known: float = 0.0   # >0: matched patients (same gene, other papers) also raise KNOWN
                                     # diseases' symptom probabilities, to at most this x their share
     organ_known: float = 0.0        # >0: KNOWN diseases get a floor for symptoms in organ systems the
                                     # gene's mouse knockout / tissue expression points to
+
+    # --- Parents' DNA (twentygenes/family.py; only used when a parent's file is given). Likelihood ratios from
+    #     published family studies: about 78% of dominant diagnoses are new mutations, while nearly all other rare
+    #     variants are inherited. Capped, because sequencing can miss a parent's variant ---
+    parent_inherited: float = 0.15  # one copy, also in a healthy parent (some carriers stay healthy)
+    parent_new: float = 10.0        # one copy, shown to be absent in both parents
+    parent_new_unsure: float = 3.0  # ...not seen in either, but not shown to be absent
+    parent_affected: float = 2.0    # one copy, from a parent with the same illness
+    parent_affected_lacks: float = 0.3  # one copy, the parent with the same illness doesn't have it
+    parent_one_lacks: float = 1.8   # only one parent known, healthy, without it
+    parent_same_genotype: float = 0.1   # recessive: a healthy parent has the same two hits
 
     # --- Undescribed ("new") diseases ---
     p_new_disease: float = 0.25     # share of single-cause prior on a disease not yet in HPO (tuned on dev; was 0.15)
@@ -132,6 +150,8 @@ class Config:
                                     # characteristic features (frequent in them, rare overall); "hybrid":
                                     # the most informative among those characteristic features
     confirm_units: int = 3          # confirm / hybrid: features of this many leading explanations
+    rank_false_negative: float = -1.0   # >=0: asked_false_negative for the belief that ranks and names the genes
+                                    # only (needs gene_rate_rank_only); the questions keep the usual noise
     asked_false_negative: float = -1.0  # >=0: separate noise for ANSWERED QUESTIONS (recorded symptoms
     asked_false_positive: float = -1.0  # keep answer_false_*); -1 = same as recorded
     no_evidence_cap: float = 0.0    # >0: total evidence (nats) "no" answers can put against one explanation

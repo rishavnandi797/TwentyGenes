@@ -94,7 +94,7 @@ def main():
 
     # check on held-out patients that reached 90% (in the realistic mix)
     tab = {"edges": GAP_EDGES, "curves": curves}
-    hits = within1 = inside = tot = 0.0
+    within1 = inside = tot = 0.0
     kinds = {d[2] for d in test}
     count = {k: sum(1 for d in test if d[2] == k) for k in kinds}
     for d in test:
@@ -103,7 +103,6 @@ def main():
         if d[4] is None:
             continue
         tot += w
-        hits += w * (est is not None)
         if est is not None:
             within1 += w * (abs(est - d[4]) <= 1)
             inside += w * (low <= d[4] <= (high if high is not None else 10 ** 6))

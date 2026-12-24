@@ -333,7 +333,7 @@ def run_twentygenes(args):
         case = by_id[m["case_id"]]
         sim = from_case(case, kb_lf, np.random.default_rng(args.seed * 100003 + n), args.answers)
         if args.answers == "cohort":
-            sim.cohort = cohort.answerer(case.diseases, keep)
+            sim.cohort = cohort.answerer(case.diseases, keep, prior=args.answer_prior)
         yes, no = set(), set()
         for k in range(1, args.max_q + 1):
             q, _ = choose_question(b, n_asked=k - 1)
@@ -506,6 +506,8 @@ def main():
     ap.add_argument("--matched", action="store_true", help="twentygenes: matched published patients + gene evidence")
     ap.add_argument("--answers", choices=["cohort", "record"], default="cohort",
                     help="twentygenes: questions answered from other patients (cohort) or the own record only")
+    ap.add_argument("--answer-prior", choices=["half", "general"], default="general",
+                    help="as in leakfree_benchmark.py; half reproduces the results logged before 2026-12-24")
     ap.add_argument("--vs", default="lirical", help="report: compare --name with this tool or Twenty Genes variant")
     ap.add_argument("--out", default="", help="report: output file")
     args = ap.parse_args()

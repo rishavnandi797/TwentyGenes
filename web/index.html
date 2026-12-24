@@ -189,6 +189,30 @@
       filtered by how common they are in the chosen ancestry, and the exact variant behind each gene is shown.
       No file handy? <a href="/examples/example_two_causes.vcf" download>Download a synthetic example</a> (two planted causes).</div>
 
+    <details id="family" style="margin-top:14px">
+      <summary>Parents' DNA <small>(optional; shows which variants are new in the patient)</small></summary>
+      <div class="row">
+        <div><label for="vcfMother">Mother's VCF</label><input type="file" id="vcfMother" accept=".vcf,.gz,.vcf.gz,text/plain">
+          <label for="healthMother">Does she have the same illness?</label>
+          <select id="healthMother"><option value="">Choose…</option><option value="healthy">No</option>
+            <option value="affected">Yes</option><option value="unknown">Not sure</option></select></div>
+        <div><label for="vcfFather">Father's VCF</label><input type="file" id="vcfFather" accept=".vcf,.gz,.vcf.gz,text/plain">
+          <label for="healthFather">Does he have the same illness?</label>
+          <select id="healthFather"><option value="">Choose…</option><option value="healthy">No</option>
+            <option value="affected">Yes</option><option value="unknown">Not sure</option></select></div>
+      </div>
+      <div class="hint">Is the whole family in one file? Upload it above as the sequencing file, leave the two files here empty, and
+        type the sample names from its header line. This works best, because it shows whether a parent was read well at each spot.</div>
+      <div class="row">
+        <div><label for="sampleChild">Patient's sample name</label><input id="sampleChild" autocomplete="off"></div>
+        <div><label for="sampleMother">Mother's</label><input id="sampleMother" autocomplete="off"></div>
+        <div><label for="sampleFather">Father's</label><input id="sampleFather" autocomplete="off"></div>
+      </div>
+      <div class="hint">One parent alone also helps. Only use a parent's DNA with their permission. Twenty Genes compares the files only
+        to see where the patient's variants come from; it is not a test of family relationships.</div>
+      <div class="hint"><b>Tested on made-up families only, not real ones.</b> It can push down a cause that was inherited from a healthy parent.</div>
+    </details>
+
     <label>Candidate genes from sequencing <small>(optional; one per line: GENE score zygosity)</small></label>
     <textarea id="genes" placeholder="STXBP1 0.9 het&#10;SCN1A 0.4 het&#10;MPV17 0.7 hom"></textarea>
     <div class="hint">Score 0–1 = how damaging the variant looks (default 0.5). Zygosity: het, hom, hemi or comphet (default het).
@@ -215,7 +239,7 @@
             <button class="y" data-a="yes">Yes</button>
             <button class="n" data-a="no">No</button>
             <button data-a="unknown">Don't know</button>
-            <button class="auto hidden" data-a="auto" id="autoBtn" title="Answer from the published record; if it doesn't say, from other published patients with the same disease, or Don't know">From record</button>
+            <button class="auto hidden" data-a="auto" id="autoBtn" title="Answer from the published record; if it doesn't say, an estimate from other published patients, mainly those with the same disease, or Don't know">From record</button>
           </div>
           <div class="small-actions">
             <button class="link" id="undoBtn">Undo last answer</button>
@@ -270,7 +294,7 @@
   <button class="link" id="dzClose" style="float:right">Close ✕</button>
   <div id="dzBody"></div>
 </div></div>
-<footer>Research prototype. Not for clinical decisions. Probabilities come from HPO annotations and simulated benchmarks.</footer>
+<footer>Research prototype. Not for clinical decisions. Probabilities come from HPO annotations and simulated benchmarks. <a href="/privacy" target="_blank" rel="noopener">Privacy policy</a></footer>
 
 <script>
 const $ = id => document.getElementById(id);
@@ -347,14 +371,18 @@ function showError(where, err) { $(where).innerHTML = `<div class="banner err" s
 $("startBtn").onclick = async () => {
   if (!terms.length) return showError("setupMsg", new Error("Add at least one symptom first."));
   const file = $("vcf").files[0];
-  if (file && file.size > 300 * 1024 * 1024) return showError("setupMsg", new Error("That file is over 300 MB. Filter it to coding regions or annotate it with VEP first."));
+  const mother = $("vcfMother").files[0], father = $("vcfFather").files[0];
+  if ([file, mother, father].some(f => f && f.size > 300 * 1024 * 1024)) return showError("setupMsg", new Error("That file is over 300 MB. Filter it to coding regions or annotate it with VEP first."));
   setBusy(true, "setupMsg", file ? "Reading the VCF and checking variants against ClinVar…" : "Scoring every candidate…");
   try {
-    const vcf = file ? await toBase64(file) : null;
+    const [vcf, vcf_mother, vcf_father] = await Promise.all([file, mother, father].map(f => f ? toBase64(f) : null));
     const st = await api("/api/start", {terms: terms.map(t => t.id), age: $("age").value, sex: $("sex").value,
                                         onset_age: $("onset").value, history: pastTerms.map(t => t.id),
                                         ancestry: $("ancestry").value, consanguineous: $("consang").checked,
-                                        genes: $("genes").value, vcf, max_q: $("maxq").value});
+                                        genes: $("genes").value, vcf, vcf_mother, vcf_father,
+                                        mother_health: $("healthMother").value, father_health: $("healthFather").value,
+                                        child_sample: $("sampleChild").value, mother_sample: $("sampleMother").value,
+                                        father_sample: $("sampleFather").value, max_q: $("maxq").value});
     setBusy(false, "setupMsg"); open(st);
   } catch (e) { setBusy(false, "setupMsg"); showError("setupMsg", e); }
 };
@@ -415,7 +443,7 @@ function draw(st) {
   // messages: notes from the start of the session stay; the new-disease warning follows the latest state
   if (st.warnings) {
     notes = "";
-    if (st.example_note) notes += `<div class="banner warn"><b>Example patient</b>${esc(st.example_note)} Use “From record” to answer from what the clinicians reported. When the record doesn't say, it answers from other published patients with the same disease, or “Don't know”.</div>`;
+    if (st.example_note) notes += `<div class="banner warn"><b>Example patient</b>${esc(st.example_note)} Use “From record” to answer from what the clinicians reported. When the record doesn't say, it estimates the answer from other published patients, mainly those with the same disease, or “Don't know”.</div>`;
     st.warnings.forEach(w => notes += `<div class="banner warn">${esc(w)}</div>`);
   }
   // most of it in genes that already have known diseases: a new disease of that gene and an atypical form of
@@ -445,6 +473,8 @@ function draw(st) {
     $("openSub").innerHTML = (oq.why === "unnamed"
       ? `No gene has reached 50% yet. A finding not entered yet can settle it: on simulated patients whose gene ` +
         `causes a disease not described yet, asking this (with matched patients weighed more) raised the share solved from 36% to 57%. `
+      : oq.why === "check"
+      ? `A finding not entered yet can help settle which gene is the cause. `
       : `Confidence is ${pct(st.confidence)}, enough to stop. Before stopping, one more finding ` +
         `can reveal a second condition: on simulated patients with two diseases, asking this raised the share with both genes named correctly from 24% to 39%. `) +
       `Pick a finding from the list to add it, or choose “Nothing else”.` + (st.total_cost ? ` · effort so far: ${st.total_cost}` : "");
@@ -490,7 +520,7 @@ function draw(st) {
   // answers
   $("answerChips").innerHTML = st.answers.map(a =>
     `<span class="chip ${a.answer === "yes" ? "" : a.answer}" title="${a.id}">${a.answer === "no" ? "no " : a.answer === "unknown" ? "? " : ""}${esc(a.name)}</span>`).join("");
-  $("patientLine").textContent = [st.age != null ? `Age ${st.age}` : "Age unknown", st.sex ? st.sex.toLowerCase() : "sex unknown",
+  $("patientLine").textContent = [st.age != null ? `Age ${st.age}` : "Age unknown", ["MALE", "FEMALE"].includes(st.sex) ? st.sex.toLowerCase() : "sex unknown",
     ...(st.onset_age != null ? [`symptoms began at ${+st.onset_age.toFixed(1)}`] : []),
     ...(st.history && st.history.length ? [`${st.history.length} past problem${st.history.length > 1 ? "s" : ""}`] : []),
     st.mode === "genes" ? `${st.n_candidates} candidate genes` : "symptoms only (all known diseases)"].join(" · ");

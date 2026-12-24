@@ -20,7 +20,6 @@ ARMS = ("first_visit", "after_questions", "all_recorded")
 ARM_TITLE = {"first_visit": "First visit: 3 symptoms",
              "after_questions": "After Twenty Genes' 15 questions (same answers given to every tool)",
              "all_recorded": "Every symptom in the publication"}
-NOT_FOUND = 10 ** 6
 
 
 def read_ranks(path):

@@ -19,7 +19,6 @@ def snap(belief, truth, step, question=None, answer=None):
         named = belief.named_genes(0)
         miss = [g for g in truth if g not in named]
         yes = [t for t, a in belief.answers.items() if a == "yes"]
-        import numpy as np
         marg = belief.unit_marginals(); best = {}
         for i, g in enumerate(belief.unit_genes):
             if g not in best or marg[i] > marg[best[g]]: best[g] = i

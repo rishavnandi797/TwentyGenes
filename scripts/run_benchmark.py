@@ -13,6 +13,7 @@ import pickle
 import sys
 import time
 import zlib
+from dataclasses import replace
 from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
@@ -58,6 +59,15 @@ def _init_worker(kb_path, phenopackets, args):
     for c in cases:
         mm_db.setdefault(c.genes[0][0], []).append((c.case_id, kb.onto.implied(c.present)))
     sim_kb = Knowledge.load(args.sim_kb) if getattr(args, "sim_kb", "") else kb
+    if args.exome != "none":
+        from real_exomes import load_people
+        from twentygenes.indicators import VariantTypes, load_variant_types
+        from twentygenes.leakfree import paper_of
+        _W["people"], _W["scores"], _W["rates"] = load_people(args.exome, args.split_people)
+        if args.parents != "none":
+            _W["trios"] = load_trios(args, make_config(args.set))
+        types = load_variant_types(args.phenopackets, cache=os.path.join(ROOT, "data", "variant_types.pkl"))
+        _W.update(types=types, vt=VariantTypes(cases, types, paper_of), paper_of=paper_of)
     _W.update(kb=kb, sim_kb=sim_kb, evidence=evidence, mm_db=mm_db, unknown_pool=sorted(evidence.all_genes()),
               cfg=make_config(args.set), args=args)
 
@@ -74,6 +84,65 @@ def make_config(overrides):
     return cfg
 
 
+def split_ranking(rated, cfg):
+    """gene_rate_rank_only: extra run_case arguments. With rank_false_negative the ranking without it is logged too."""
+    rankers = [(rated, cfg)]
+    if cfg.rank_false_negative >= 0:
+        rankers.append((rated, replace(cfg, asked_false_negative=cfg.rank_false_negative)))
+    return dict(rankers=rankers, all_steps=[])
+
+
+def add_parents_option(ap):
+    ap.add_argument("--parents", choices=["none", "rank", "all"], default="none",
+                    help="the patient's exome is a child of two real people (scripts/real_exomes.py trios) and the parents' "
+                         "DNA is used to rank the genes (rank) or also to choose the questions (all). <out>_background.csv "
+                         "is the ranking without the parents. Needs --exome real_am and the website's ranking settings")
+    ap.add_argument("--origins", default="0.75,0.15,0.10", help="with --parents: share of true single-copy variants that "
+                    "are new, from a healthy parent, or from a parent with the same illness")
+
+
+def family_run(true_genes, types, sex, seed, scores, W, args, cfg):
+    """--parents: (candidates that choose the questions, every candidate's symbol, extra run_case arguments)."""
+    from real_exomes import family_candidates
+    kb = W["kb"]
+    recessive = {g for g, _ in true_genes if {m for d in kb.gene_diseases.get(g, []) for m in kb.inheritance[d]} == {"AR"}}
+    alone, family = family_candidates(true_genes, types, sex, seed, W["trios"], scores, recessive,
+                                      [float(x) for x in args.origins.split(",")])
+    rank_cfg = replace(cfg, asked_false_negative=cfg.rank_false_negative)
+    seen = {c.symbol: c for c in alone + family}
+    return (family if args.parents == "all" else alone), list(seen.values()), dict(
+        rankers=[(W["rates"].apply(c, cfg), rank_cfg) for c in (alone, family)], all_steps=[])
+
+
+def load_trios(args, cfg):
+    from real_exomes import TRIOS
+    if args.exome != "real_am" or not args.split_people or not cfg.gene_rate_rank_only or cfg.rank_false_negative < 0:
+        sys.exit("--parents needs --exome real_am --split-people and gene_rate_weight, gene_rate_rank_only, rank_false_negative")
+    with open(TRIOS, "rb") as fh:
+        return pickle.load(fh)
+
+
+def with_asker(steps, split_runs):
+    """(extra columns, steps) per scoring: a gene_rate_rank_only run also logs the scorings it is compared with."""
+    if not split_runs:
+        return [({}, steps)]
+    names = ["default", "background"][:len(split_runs["all_steps"]) - 1] + ["ranking"]
+    return [(dict(scores=n), s) for n, s in zip(names, split_runs["all_steps"])]
+
+
+def write_rows(path, rows):
+    """The CSV; the other scorings of a gene_rate_rank_only run go to <path>_default.csv and <path>_background.csv."""
+    parts = {path: [r for r in rows if r.get("scores", "ranking") == "ranking"]}
+    for name in ("default", "background"):
+        parts[f"{os.path.splitext(path)[0]}_{name}.csv"] = [r for r in rows if r.get("scores") == name]
+    for name, part in parts.items():
+        if part or name == path:
+            with open(name, "w", newline="", encoding="utf-8") as fh:
+                w = csv.DictWriter(fh, fieldnames=list(dict.fromkeys(k for r in part for k in r)))  # strategies log different columns
+                w.writeheader()
+                w.writerows(part)
+
+
 def run_patient(task):
     n, kind, group = task
     kb, evidence, mm_db, cfg, args = _W["kb"], _W["evidence"], _W["mm_db"], _W["cfg"], _W["args"]
@@ -84,21 +153,38 @@ def run_patient(task):
         skb = _W["sim_kb"]   # simulated answers may come from a different knowledge file (--sim-kb)
         sim = merge_cases(*group, skb, r, args.sim) if len(group) > 1 else from_case(group[0], skb, r, args.sim)
         cands = synth_candidates(sim.true_genes, kb, r, args.n_decoys, args.n_unknown, _W["unknown_pool"])
+        vfit, split_runs, everyone = None, {}, None
+        if args.exome != "none":
+            from real_exomes import real_candidates
+            types = {g: t for c in group for g, t in _W["types"].get(c.case_id, {}).items()}
+            scores = {g: s for c in group for g, s in _W["scores"].get(c.case_id, {}).items()}
+            if args.parents != "none":
+                cands, everyone, split_runs = family_run(sim.true_genes, types, sim.sex, case_seed + 17, scores, _W, args, cfg)
+            else:
+                cands = real_candidates(sim.true_genes, types, sim.sex, case_seed + 17, _W["people"], scores)
+            if cfg.gene_rate_weight > 0 and not split_runs:
+                rated = _W["rates"].apply(cands, cfg)
+                if cfg.gene_rate_rank_only:
+                    split_runs = split_ranking(rated, cfg)
+                else:
+                    cands = rated
+            papers = {_W["paper_of"](c) for c in group}
+            vfit = _W["vt"].weigher(lambda p: p not in papers, cfg)
         own = set(sim.case_id.split("+"))
         mm_rng = np.random.default_rng(case_seed + 7)
         matchmaker = {}
         if args.mm_max > 0:
-            for call in cands:
+            for call in everyone or cands:
                 others = [prof for cid, prof in mm_db.get(call.symbol, []) if cid not in own]
                 if others:
                     pick = mm_rng.choice(len(others), size=min(args.mm_max, len(others)), replace=False)
                     matchmaker[call.symbol] = [others[k] for k in pick]
         hide = [g for g, _ in sim.true_genes] if kind == "new" else []
         hide_rows = sim.true_rows if kind == "expansion" else []   # only this disease entry: the gene stays known
-        for step in run_case(sim, kb, cfg, strat, cands, r, args.n_initial, args.max_q,
-                             evidence=evidence, matchmaker=matchmaker, hide_genes=hide, hide_rows=hide_rows):
-            rows.append(dict(patient=n, case_id=sim.case_id, kind=kind, strategy=strat,
-                             age=sim.age_years, **step))
+        steps = run_case(sim, kb, cfg, strat, cands, r, args.n_initial, args.max_q, evidence=evidence,
+                         matchmaker=matchmaker, hide_genes=hide, hide_rows=hide_rows, vclass_fit=vfit, **split_runs)
+        for name, part in with_asker(steps, split_runs):
+            rows += [dict(patient=n, case_id=sim.case_id, kind=kind, strategy=strat, age=sim.age_years, **name, **s) for s in part]
     return rows
 
 
@@ -123,6 +209,14 @@ def main():
     ap.add_argument("--n-decoys", type=int, default=150,
                     help="decoy candidate genes per patient; raise it if top-1 is already high before any question")
     ap.add_argument("--n-unknown", type=int, default=100, help="extra decoys in genes with no known disease")
+    ap.add_argument("--exome", choices=["none", "real", "real_am"], default="none",
+                    help="real = a real person's candidate genes instead of simulated decoys (scripts/real_exomes.py "
+                         "people); also needed for variant_class_weight; real_am = the same with missense variants scored by "
+                         "AlphaMissense")
+    ap.add_argument("--split-people", action="store_true",
+                    help="half of the real people supply only gene background rates (gene_rate_weight), the other half "
+                         "only candidate genes")
+    add_parents_option(ap)
     ap.add_argument("--mm-max", type=int, default=2,
                     help="max other patients per gene in the matchmaker database (0 = no matchmaking)")
     ap.add_argument("--n-initial", type=int, default=3)
@@ -134,7 +228,8 @@ def main():
     ap.add_argument("--set", nargs="*", default=[], metavar="NAME=VALUE",
                     help="override settings from twentygenes/config.py for this run")
     args = ap.parse_args()
-    make_config(args.set)  # fail early on a typo
+    if make_config(args.set).gene_rate_weight > 0 and not args.split_people:  # also fails early on a typo
+        sys.exit("gene_rate_weight needs --exome real or real_am with --split-people")
     args.strategy_list = [s.strip() for s in args.strategies.split(",") if s.strip()]
     for s in args.strategy_list:
         if s not in STRATEGIES:
@@ -198,11 +293,7 @@ def main():
                     print(f"  {k + 1}/{len(plan)} patients  ({time.time() - t0:.0f}s)")
     rows = [r for chunk in results for r in chunk]
 
-    with open(args.out, "w", newline="", encoding="utf-8") as fh:
-        fields = list(dict.fromkeys(k for r in rows for k in r))   # strategies log different columns
-        w = csv.DictWriter(fh, fieldnames=fields)
-        w.writeheader()
-        w.writerows(rows)
+    write_rows(args.out, rows)
     print(f"wrote {len(rows)} rows to {args.out} in {time.time() - t0:.0f}s")
 
 

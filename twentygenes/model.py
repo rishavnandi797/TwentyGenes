@@ -17,7 +17,7 @@ from __future__ import annotations
 import numpy as np
 
 from .config import Config
-from .genotype import inheritance_fits
+from .genotype import inheritance_weight
 
 
 def answer_prob_yes(p_present, cfg):
@@ -141,9 +141,8 @@ class Belief:
                 score = max(call.score, 1e-3)   
                 ds = self.known_rows(call.symbol)
                 for d in ds:
-                    fits = inheritance_fits(kb.inheritance[d], call.zygosity, self.sex)
                     units.append((d, call.symbol))
-                    w = score * (1.0 if fits else cfg.inheritance_mismatch) / len(ds)
+                    w = score * inheritance_weight(kb.inheritance[d], call, self.sex, cfg.inheritance_mismatch) / len(ds)
                     if cfg.constraint_known and ev is not None:
                         w *= ev.constraint_factor(call.symbol, call.zygosity)
                     if self.vclass_fit is not None and getattr(call, "vclass", ""):
@@ -153,6 +152,7 @@ class Belief:
                 for call in candidates:
                     known = bool(self.known_rows(call.symbol))
                     w = max(call.score, 1e-3) * (cfg.expansion_factor if known else 1.0)
+                    w *= inheritance_weight(set(), call, self.sex, cfg.inheritance_mismatch)
                     if ev is not None:
                         w *= ev.constraint_factor(call.symbol, call.zygosity)
                     units.append((-1, call.symbol))

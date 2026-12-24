@@ -78,9 +78,14 @@ def _snapshot(belief, truth, step, question=None, answer=None):
 
 
 def run_case(sim, kb, cfg, strategy, candidates, rng, n_initial=3, max_questions=10,
-             evidence=None, matchmaker=None, hide_genes=(), demo=None, vclass_fit=None, hide_rows=()):
+             evidence=None, matchmaker=None, hide_genes=(), demo=None, vclass_fit=None, hide_rows=(),
+             rankers=(), all_steps=None):
     """demo: optional callable(disease ids) -> weight per disease from the patient's sex, age and
-    vital status (see twentygenes.leakfree.Demographics); used when cfg.demo_weight > 0."""
+    vital status (see twentygenes.leakfree.Demographics); used when cfg.demo_weight > 0.
+    rankers: [(the same genes with other scores, config), ...] (cfg.gene_rate_rank_only). The last one ranks and
+    names the genes in the returned steps, while `candidates` and `cfg` still choose the questions. all_steps:
+    optional list that receives the steps as ranked by `candidates` (what a run without rankers returns), then by
+    each ranker."""
     spec = STRATEGIES[strategy]
     cfg = replace(cfg, use_age=spec["age"])
     truth = [g for g, _ in sim.true_genes]
@@ -88,12 +93,28 @@ def run_case(sim, kb, cfg, strategy, candidates, rng, n_initial=3, max_questions
     hist = cfg.use_history
     use_onset = hist and cfg.history_parts in ("both", "onset")
     use_past = hist and cfg.history_parts in ("both", "terms")
-    belief = Belief(kb, cfg, candidates if spec["dna"] else None, sim.age_years, sim.sex,
-                    allow_pairs=spec["pairs"], evidence=evidence, matchmaker=matchmaker,
-                    hide_genes=hide_genes, hide_rows=hide_rows, allow_new=spec["new"],
-                    onset_age=getattr(sim, "onset_age", None) if use_onset else None,
-                    demo=demo if cfg.demo_weight > 0 else None,
-                    vclass_fit=vclass_fit if cfg.variant_class_weight > 0 else None)
+    def make(cands, cfg=cfg):
+        return Belief(kb, cfg, cands if spec["dna"] else None, sim.age_years, sim.sex,
+                      allow_pairs=spec["pairs"], evidence=evidence, matchmaker=matchmaker,
+                      hide_genes=hide_genes, hide_rows=hide_rows, allow_new=spec["new"],
+                      onset_age=getattr(sim, "onset_age", None) if use_onset else None,
+                      demo=demo if cfg.demo_weight > 0 else None,
+                      vclass_fit=vclass_fit if cfg.variant_class_weight > 0 else None)
+    belief = make(candidates)       # chooses the questions
+    if rankers and spec["picker"] is None:
+        raise ValueError("rankers need a strategy that asks questions")
+    everyone = [belief] + [make(c, replace(rc, use_age=spec["age"])) for c, rc in rankers]
+    logs = [(b, []) for b in (everyone if all_steps is not None else everyone[-1:])]
+
+    def tell(term, answer, **kw):
+        for b in everyone:
+            b.set_answer(term, answer, **kw)
+
+    def log(k, *qa, **extra):
+        for b in everyone:
+            b.update()
+        for b, out in logs:
+            out.append(dict(_snapshot(b, truth, k, *qa), **extra))
 
     if spec["picker"] is None:
         for t in sim.present:
@@ -107,10 +128,8 @@ def run_case(sim, kb, cfg, strategy, candidates, rng, n_initial=3, max_questions
     past = sim.history_terms(kb) if use_past and hasattr(sim, "history_terms") else []
     initial = sim.initial_terms(n_initial, kb)
     for t in past + initial:
-        belief.set_answer(t, "yes")
-    belief.update()
-    steps = [dict(_snapshot(belief, truth, 0), question="|".join(initial), answer="initial",
-                  n_history=len(past), cost=0, total_cost=0)]
+        tell(t, "yes")
+    log(0, "|".join(initial), "initial", n_history=len(past), cost=0, total_cost=0)
     total = 0
     n_open = 0
     for k in range(1, max_questions + 1):
@@ -122,26 +141,28 @@ def run_case(sim, kb, cfg, strategy, candidates, rng, n_initial=3, max_questions
             t = sim.volunteer(belief.answers, kb)
             if t is not None:
                 n_open += 1
-                belief.set_answer(t, "yes")
-                belief.update()
+                tell(t, "yes")
                 total += 1
-                steps.append(dict(_snapshot(belief, truth, k, t, "volunteered"), cost=1, total_cost=total))
+                log(k, t, "volunteered", cost=1, total_cost=total)
                 continue
         if spec["picker"] == "ig":
             q, ig = choose_question(belief, n_asked=k - 1)
             # what the website would recommend at this point (logged for scripts/fit_pacing.py)
             need = max(entropy(belief.post) - target_entropy(belief.post, cfg.stop_confidence), 0.0)
-            steps[-1].update(need=round(need, 5), next_gain=round(ig, 5),
-                             est_remaining=(estimate_remaining(belief, ig)[0] if q else 0) or "")
+            left = (estimate_remaining(belief, ig)[0] if q else 0) or ""
+            for _, out in logs:
+                out[-1].update(need=round(need, 5), next_gain=round(ig, 5), est_remaining=left)
         else:
             q, _ = choose_random(belief, rng)
         if q is None:
-            steps.append(dict(steps[-1], step=k, question="", answer=""))
+            for _, out in logs:
+                out.append(dict(out[-1], step=k, question="", answer=""))
             continue
         a = sim.answer(q)
-        belief.set_answer(q, a, asked=True)
-        belief.update()
+        tell(q, a, asked=True)
         c = cost(q, kb.onto)
         total += c
-        steps.append(dict(_snapshot(belief, truth, k, q, a), cost=c, total_cost=total))
-    return steps
+        log(k, q, a, cost=c, total_cost=total)
+    if all_steps is not None:
+        all_steps.extend(out for _, out in logs)
+    return logs[-1][1]

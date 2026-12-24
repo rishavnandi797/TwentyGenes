@@ -403,6 +403,110 @@ def test_simulator(kb):
         assert bool(runs[0][0]["set_genes"]) == named
         assert "volunteered" not in [s["answer"] for s in runs[-1]]
         assert (runs[0][1]["answer"] == "volunteered") == (not named)
+    # rankers: same questions and answers as a plain run; only the ranking uses the other scores
+    ask = all_calls([("GENEA", "het"), ("GENEB", "het"), ("GENEC", "het")])
+    other = [replace(c, score=c.score * 0.01) if c.symbol == "GENEA" else c for c in ask]
+
+    def go(calls, **kw):
+        sim4 = from_case(cases["case1"], kb, np.random.default_rng(5), mode="exam")
+        return run_case(sim4, kb, Config(), "twentygenes", calls, np.random.default_rng(5), n_initial=1, max_questions=3, **kw)
+    plain, logs = go(ask), []
+    soft = replace(Config(), asked_false_negative=0.5)
+    softer = go(ask, rankers=[(other, Config()), (other, soft)], all_steps=logs)
+    split = go(ask, rankers=[(other, Config())])
+    assert logs == [plain, split, softer]
+    assert [s["answer"] for s in plain].count("no") and softer[-1]["top_prob"] != split[-1]["top_prob"]
+    assert [s["question"] for s in softer] == [s["question"] for s in plain] and softer[0] == split[0]
+    qa = lambda run: [(s["question"], s["answer"], s["total_cost"]) for s in run]  # noqa: E731
+    assert qa(split) == qa(plain) and split[0]["top_prob"] != plain[0]["top_prob"]
+    assert split[0]["top_prob"] == go(other)[0]["top_prob"]      # same first ranking as a run on the other scores
+
+
+def test_website_ranking(kb):
+    """Uploaded VCF: two beliefs share the answers; the original scores ask, the lowered ones rank (web/server.py)."""
+    sys.path.insert(0, os.path.join(ROOT, "web"))
+    from dataclasses import replace
+    import server
+    server.S.update(kb=kb, cfg=Config(), evidence=None, matchmaker={})
+    ask = all_calls([("GENEA", "het"), ("GENEB", "het"), ("GENEC", "het")])
+    low = [replace(c, score=c.score * 0.01) if c.symbol == "GENEA" else c for c in ask]
+    start = sorted(kb.term_index)[:1]
+    plain = server.new_session(start, 5, None, ask, 5)
+    both = server.new_session(start, 5, None, ask, 5, rank_candidates=low)
+    first, second = server.state(plain), server.state(both)
+    assert first["question"] == second["question"] and first["question"]
+    p = lambda out: {g["gene"]: g["p"] for g in out["genes"]}  # noqa: E731
+    before = p(second)
+    assert before.get("GENEA", 0) < p(first)["GENEA"]
+    term = second["question"]["id"]
+    after = [server.api_answer({"sid": x["sid"], "term": term, "answer": "yes"})[1] for x in (plain, both)]
+    assert after[0]["question"] == after[1]["question"] and after[0]["answers"] == after[1]["answers"]
+    assert both["ranker"].answers == both["belief"].answers and p(after[1]) != before
+    undone = server.api_undo({"sid": both["sid"]})[1]
+    assert p(undone) == before and term not in both["ranker"].answers
+    assert plain["ranker"] is None
+    # a "no" to a question counts for less in the ranking only (Experiment 26); recorded findings keep their noise
+    assert both["ranker"].cfg.asked_false_negative == 0.3 and both["belief"].cfg.asked_false_negative < 0
+    server.api_answer({"sid": both["sid"], "term": term, "answer": "no"})
+    assert term in both["ranker"].asked and term in both["belief"].asked
+    soft = dict(both["ranker"].gene_marginals())
+    both["ranker"].cfg = server.S["cfg"]
+    both["ranker"].update()
+    assert any(abs(soft[g] - x) > 1e-6 for g, x in both["ranker"].gene_marginals().items())
+
+
+def test_website_parents(kb):
+    """Parents' files through /api/start (web/server.py)."""
+    import base64
+    import server
+    from twentygenes.variants import VariantDB
+    server.S.update(kb=kb, cfg=Config(), evidence=None, matchmaker={}, vdb=VariantDB(os.path.join(FIX, "no_data")), gene_set=set(),
+                    rates=None)
+    head = ('##fileformat=VCFv4.2\n##INFO=<ID=CSQ,Number=.,Type=String,Description="Format: Allele|Consequence|SYMBOL">\n'
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t")
+    row = lambda pos, gene, gts: f"1\t{pos}\t.\tG\tA\t50\tPASS\tCSQ=A|stop_gained|{gene}\tGT:DP\t" + "\t".join(f"{g}:30" for g in gts)  # noqa: E731
+    enc = lambda names, rows: base64.b64encode((head + "\t".join(names) + "\n" + "\n".join(rows) + "\n").encode()).decode()  # noqa: E731
+    family = enc(("kid", "mum", "dad"), [row(10, "GENEA", ("0/1", "0/0", "0/0")), row(20, "GENEB", ("0/1", "0/1", "0/0"))])
+    kid = enc(("kid",), [row(10, "GENEA", ("0/1",)), row(20, "GENEB", ("0/1",))])
+    mum, dad = enc(("mum",), [row(20, "GENEB", ("0/1",))]), enc(("dad",), [row(30, "GENEC", ("0/1",))])
+    start = lambda **kw: server.api_start(dict(terms=sorted(kb.term_index)[:1], **kw))  # noqa: E731
+    ok = dict(mother_health="healthy", father_health="healthy")
+    p = lambda out: {g["gene"]: g["p"] for g in out["genes"]}  # noqa: E731
+    code, alone = start(vcf=kid)
+    assert code == 200 and "parents" not in " ".join(alone["warnings"]).lower()
+    ratio = lambda out: p(out)["GENEA"] / p(out)["GENEB"]  # noqa: E731
+    for kw in (dict(vcf=family, child_sample="kid", mother_sample="mum", father_sample="dad"),
+               dict(vcf=kid, vcf_mother=mum, vcf_father=dad)):
+        code, out = start(**kw, **ok)
+        assert code == 200 and ratio(out) > 2 * ratio(alone), out
+        assert any("parents' DNA" in w for w in out["warnings"])
+    assert any("holds 3 samples" in w for w in start(vcf=family)[1]["warnings"])
+    for bad in (dict(vcf=kid, vcf_mother=mum), dict(vcf_mother=mum, **ok), dict(vcf=kid, vcf_mother=mum, father_sample="dad", **ok),
+                dict(vcf=family, mother_sample="nobody", **ok)):
+        try:
+            code = start(**bad)[0]
+        except server.BadInput:      # the request handler answers 400
+            code = 400
+        assert code == 400, bad
+
+
+def test_inheritance_weight(kb):
+    from dataclasses import replace
+    from twentygenes.genotype import GeneCall, inheritance_fits, inheritance_weight
+    modes = ("AD", "AR", "XL", "XLR", "XLD", "MT", "YL")
+    for m in [set()] + [{a, b} for a in modes for b in modes]:          # without parents' DNA: as before
+        for z in ("het", "hom", "hemi", "comphet"):
+            for sex in ("MALE", "FEMALE", None):
+                assert inheritance_weight(m, GeneCall("G", .5, z), sex, .02) == (1.0 if inheritance_fits(m, z, sex) else .02)
+    new, passed = GeneCall("G", .5, "het", dom=10.0), GeneCall("G", .5, "comphet", dom=.15)
+    assert inheritance_weight({"AD"}, new, None, .02) == 10 and inheritance_weight({"AR"}, new, None, .02) == .02
+    assert inheritance_weight({"AD"}, passed, None, .02) == .15 and inheritance_weight({"AR"}, passed, None, .02) == 1
+    assert inheritance_weight({"AD", "AR"}, passed, None, .02) == 1 and inheritance_weight(set(), new, None, .02) == 10
+    # in the model: the new mutation's gene rises, the inherited one's falls
+    calls = all_calls([("GENEA", "het"), ("GENEB", "het")])
+    p = lambda cs: dict(Belief(kb, Config(), cs).gene_marginals())  # noqa: E731
+    before, after = p(calls), p([replace(c, dom=10.0 if c.symbol == "GENEA" else .15) for c in calls])
+    assert after["GENEA"] > before["GENEA"] and after["GENEB"] < before["GENEB"]
 
 
 def test_costs_and_demographics(kb):
@@ -671,6 +775,10 @@ def test_pooling_and_indicators(kb):
     p0 = Belief(kb, Config(), calls, 30.0, None).gene_marginals()["GENEA"]
     p1 = Belief(kb, vc, calls, 30.0, None, vclass_fit=fit).gene_marginals()["GENEA"]
     assert p1 < p0 - 0.05, (p0, p1)   # GENEA's disease is mostly loss-of-function
+    # boost only: loss of function can raise an entry, nothing lowers one
+    fb = vt.weigher(lambda p: p != "PMID:c0", replace(vc, variant_class_boost_only=True))
+    assert fb("OMIM:100001", "lof") == fit("OMIM:100001", "lof") > 1 and fb("OMIM:100001", "missense") == 1.0
+    assert fb("OMIM:100003", "lof") >= 1.0 and fb("OMIM:100003", "missense") == 1.0
     # background modes: "auto" (the candidate list's own mix) and "gene" (gnomAD per gene)
     from twentygenes.indicators import gene_background
     from twentygenes.genotype import synth_candidates
@@ -683,6 +791,21 @@ def test_pooling_and_indicators(kb):
     assert fg.backgrounds(calls)["GENEA"]["lof"] > 0.8          # LoF common in GENEA's background
     assert fg.backgrounds(calls)["GENEC"] == fg.backgrounds(calls)["GENEC"]   # fallback: fixed mix
     assert fg.factor("OMIM:100001", "lof", fg.backgrounds(calls)["GENEA"]) < fit("OMIM:100001", "lof")
+    # gene background rate: common in healthy people -> lower score; weaker variants there don't count against it
+    from twentygenes.indicators import GeneRates
+    gr = GeneRates([[("GENEA", 0.6)], [("GENEA", 0.2)], [("GENEB", 0.9)], []])
+    assert (gr.rate("GENEA", 0.6), gr.rate("GENEA", 0.1), gr.rate("GENEC", 0.1)) == (0.25, 0.5, 0.0)
+    gcs = [GeneCall("GENEA", 0.6, "het", "lof"), GeneCall("GENEC", 0.6, "het")]
+    assert gr.apply(gcs, Config()) is gcs                      # off by default
+    low = gr.apply(gcs, replace(Config(), gene_rate_weight=0.5))
+    assert abs(low[0].score - 0.6 * (0.02 / 0.27) ** 0.5) < 1e-9 and low[0].vclass == "lof"
+    assert low[1].score == 0.6 and gcs[0].score == 0.6
+    # the website's rate file: counts only, same rates back
+    import tempfile
+    path = os.path.join(tempfile.mkdtemp(), "rates.json")
+    GeneRates([[("GENEA", 0.45012)], [("GENEA", 0.2)], []]).save(path)
+    back = GeneRates.load(path)
+    assert (back.rate("GENEA", 0.45012), back.rate("GENEA", 0.1), back.rate("GENEA", 0.5)) == (1 / 3, 2 / 3, 0.0)
     # realistic exome decoys: gene-weighted picks, per-gene types, type-dependent scores
     import numpy as np
     ex = dict(weight={"GENEB": 1e9, "GENEC": 1.0, "GENED": 1.0}, types={"GENEB": {"lof": 1.0, "missense": 0.0, "other": 0.0}},
@@ -766,6 +889,20 @@ def test_pheno_temperature(kb):
     assert abs(t5 - 0.5 * a1) < 1e-6, (a1, t5)           # ...unless temper_asked
 
 
+def test_answer_prior(kb):
+    """Simulated answers when one other patient informs them: a symptom that patient lacks."""
+    from types import SimpleNamespace as Case
+    from twentygenes.leakfree import Cohort
+    terms = sorted(kb.term_index)
+    rare = next(t for t in terms if t not in kb.onto.implied([terms[0]]))      # neither patient group has it
+    case = lambda i, d, present: Case(genes=[("G", "het")], diseases=[d], present=present, excluded=set(), case_id=f"PMID_{i}_x")  # noqa: E731
+    cohort = Cohort([case(1, "D1", {terms[0]})] + [case(i, "D2", {terms[0]}) for i in range(2, 40)], kb)
+    old, new = (cohort.answerer(["D1"], lambda p: True, prior=p) for p in ("half", "general"))
+    assert abs(old(rare) - 0.25) < 1e-9 and new(rare) == 0, (old(rare), new(rare))   # nobody ever had it
+    assert new(terms[0]) > 0.9
+    assert cohort.answerer(["D3"], lambda p: True, prior="general")(rare) is None
+
+
 def test_end_to_end():
     out = os.path.join(FIX, "run.csv")
     kbp = os.path.join(FIX, "knowledge.pkl")
@@ -783,10 +920,11 @@ if __name__ == "__main__":
     kb = build()
     for fn in (test_knowledge, test_age_awareness, test_not_annotation, test_single_case,
                test_dual_case, test_triple_case, test_pacing, test_question_is_useful, test_simulator,
-               test_new_disease, test_costs_and_demographics, test_onset_history,
+               test_new_disease, test_website_ranking, test_website_parents,
+               test_inheritance_weight, test_costs_and_demographics, test_onset_history,
                test_demographics_and_slack, test_gene_profile_and_constraint, test_common_diseases,
                test_question_variants, test_similarity_and_text, test_orphanet, test_pooling_and_indicators,
-               test_breadth_and_cap, test_pheno_temperature):
+               test_breadth_and_cap, test_pheno_temperature, test_answer_prior):
         fn(kb)
         print(f"ok  {fn.__name__}")
     test_end_to_end()

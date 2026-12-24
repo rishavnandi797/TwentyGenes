@@ -18,6 +18,9 @@ class GeneCall:
     score: float      # 0-1: how damaging the gene's best variant looks
     zygosity: str     # het | hom | hemi | comphet
     vclass: str = ""  # variant type: lof | missense | other ("" = unknown); see twentygenes/indicators.py
+    dom: float = 1.0  # parents' DNA: weight of a dominant disease / a recessive one (twentygenes/family.py)
+    rec: float = 1.0
+    family: tuple | None = None   # (score, zygosity, dom, rec) with parents' DNA; used once family.apply_family is called
 
 
 def synth_candidates(true_genes, kb, rng, n_decoys: int = 150, n_unknown: int = 0, unknown_pool=None,
@@ -114,3 +117,16 @@ def inheritance_fits(modes: set, zygosity: str, sex: str | None) -> bool:
             if m == "XL" or (sex or "").upper() == "MALE":
                 return True  # male X variants are often reported as het; XL is ambiguous
     return False
+
+
+def inheritance_weight(modes: set, call: GeneCall, sex: str | None, mismatch: float) -> float:
+    """Prior weight of a disease with these inheritance modes: 1 if the genotype fits, `mismatch` if not, times what
+    the parents' DNA says (call.dom / call.rec, both 1 without it). The best-fitting mode counts."""
+    if not modes:             # mode unknown: a single hit can only act alone
+        return call.dom if call.zygosity == "het" else max(call.dom, call.rec)
+    best = mismatch
+    for m in modes:
+        if inheritance_fits({m}, call.zygosity, sex):
+            alone = m in ("AD", "XLD", "YL") or (m == "XL" and call.zygosity == "het")
+            best = max(best, call.dom if alone else 1.0 if m == "MT" else call.rec)
+    return best

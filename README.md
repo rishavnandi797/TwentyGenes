@@ -16,10 +16,12 @@ Twenty Genes helps find the gene behind a rare disease. It takes a patient's can
 
 Top-10 is about 70% for Twenty Genes and 46–48% for LIRICAL. On 355 dev patients the margins were similar (+4.8 and +7.3).
 
+**With real exomes** (Experiment 20, the 355 dev patients' own variants placed in 1000 Genomes exomes): Twenty Genes ranks the true gene first in 28.7% at the first visit and 30.1% with every recorded symptom, LIRICAL's better setting in 18.6% and 17.5%. Neither tool had REVEL scores, which LIRICAL normally uses.
+
 **What the experiments found.** Details for each are in [PREREGISTRATION.md](PREREGISTRATION.md).
 - **Symptoms-only benchmarks are inflated by a leak.** HPO's disease annotations cite the patient's own paper in 76% of cases. With that paper removed, symptoms-only top-1 falls from 37–57% to 3–6%, for every tool. All results here are leak-free unless marked otherwise.
 - **The DNA is the biggest input.** Candidate genes raise top-1 about tenfold. With symptoms alone, LIRICAL is ahead (8.7% vs 5.0%). With DNA, Twenty Genes is ahead.
-- **Questions don't yet add top-1** once the DNA is in. Answers simulated from other published patients are too noisy, and a patient's own record answers almost none of the questions (0.6 of 15). Testing the question loop properly needs patients who were actually asked.
+- **Questions don't yet add top-1** once the DNA is in. Answers simulated from other published patients are too noisy, and a patient's own record answers almost none of the questions (0.6 of 15). Part of this came from the test: simulated patients said "yes" far too often when few published patients share their disease. With more realistic answers, questions raised top-1 from 46% to 59% on 253 dev patients (exploratory, after Experiment 27). Testing the question loop properly needs patients who were actually asked.
 - **Frequency shrinkage** (`freq_shrink`) stopped the questions from hurting: top-3 after 15 questions improved by +9.0 [+0.7, +17.2]. Many HPO frequencies are counts from single case reports, such as "1/1", and the model was treating them as obligatory features.
 - **When Twenty Genes is confident (≥ 90%), the genes it names are right 99% of the time** (222 of 224 simulated patients with one, two or three causes). These simulated answers are optimistic. Patients with two or three diseases often stop before the last cause is named.
 - **Tested and not adopted:**
@@ -29,6 +31,7 @@ Top-10 is about 70% for Twenty Genes and 46–48% for LIRICAL. On 355 dev patien
   - a symptom-similarity blend
   - down-weighting symptom evidence (it helps single-cause patients but hides second causes)
   - asking cheap questions only at first
+  - softer evidence against rival causes
 
   Each is kept as an option that is off by default.
 
@@ -44,7 +47,7 @@ py tests/test_twentygenes.py
 ```
 The tests build a tiny made-up dataset and should end with `ALL TESTS PASSED`.
 
-**Data.** None is included. One command downloads it from the original sources into `data/` and builds everything:
+**Data.** None is included, except counts of how often 256 public 1000 Genomes participants carry suspicious variants in each gene (`twentygenes/gene_rates.json`). One command downloads it from the original sources into `data/` and builds everything:
 ```powershell
 py scripts/setup_all.py            # everything: about 400 MB to download, a few minutes to build
 py scripts/setup_all.py --core     # only what the benchmarks need: HPO, Phenopacket Store, gene evidence
@@ -60,6 +63,8 @@ It runs the individual `download_*.py` and `build_*.py` scripts in order. Runnin
   - search symptoms by name or HP id
   - set age, sex, ancestry and consanguinity
   - upload a GRCh38 VCF or paste candidate genes (`GENE score zygosity`), or both
+- **Ranking an uploaded VCF:** genes in which healthy people often carry similar variants rank lower. The rates (`twentygenes/gene_rates.json`) come from 256 people in the 1000 Genomes Project. An answer of "no" also counts for less there than when choosing the questions, because symptoms are often missed.
+- **Parents' DNA (optional):** add the parents' VCFs, or name their samples in a family VCF. Variants that neither parent has count for more, and single copies shared with a healthy parent count for less. In a pre-registered test on made-up families (253 published patients) the true gene came first after questions in 68% instead of 50%. It has not been tested on real families, and it can push down a cause inherited from a healthy parent.
 - **Try a published patient:** this runs leak-free, with the real gene hidden among decoys.
 - **Answering:** questions are answered Yes / No / Don't know.
 - **Side panel:** it shows the leading explanations, the gene ranking, the symptoms each cause explains, and the exact variants behind each gene (ClinVar, frequency, consequence and plain-English evidence).
@@ -73,7 +78,7 @@ py scripts/demo.py --terms HP:0001250,HP:0001263 --age 2 --genes my_candidates.t
 ```
 
 **Privacy and scope.**
-- The VCF is read on the machine running the server and never leaves it. Only the disease name and gene symbol go to ClinicalTrials.gov.
+- The VCF is read on the machine running the server and never leaves it. Only the disease name and gene symbol go to ClinicalTrials.gov. Full details: [Privacy policy](PRIVACY.md).
 - Twenty Genes stops at a molecular diagnosis and pointers to care. The care guide is general and educational. It does not recommend specific drugs or doses, and it does not design gene edits.
 
 ## How it works
@@ -102,6 +107,7 @@ Every tunable number is in [`twentygenes/config.py`](twentygenes/config.py), wit
 | `model.py` | The belief over 0–3 causes, confidence, explanations |
 | `questions.py`, `costs.py`, `pacing.py` | Question choice, question cost, recommended number of questions |
 | `variants.py`, `genotype.py` | VCF reading, ClinVar, ancestry-aware frequency, variant scores, gene calls |
+| `family.py` | Parents' DNA: where each variant came from and what that says |
 | `simulate.py`, `runner.py`, `leakfree.py` | Simulated patients and the leak-free benchmark machinery |
 | `diseaseinfo.py` | Disease descriptions, care guide, ClinicalTrials.gov |
 | `evidence.py`, `orphanet.py`, `pooling.py`, `indicators.py`, `rarity.py`, `textmine.py` | Gene evidence, plus optional knowledge sources (off by default) |
@@ -118,19 +124,20 @@ py scripts/summarize.py results/multi.csv
 py scripts/multi_score.py results/a.csv results/b.csv           # paired comparison of two runs
 
 # leak-free published-patient benchmark (own paper removed; answers and matched patients from separate papers)
-py scripts/leakfree_benchmark.py questions --seed 21 --strategies twentygenes --max-q 15 --onset-leakfree --matchmaker split --set use_history=true --out results/bench.csv
+py scripts/leakfree_benchmark.py questions --seed 21 --strategies twentygenes --max-q 15 --onset-leakfree --matchmaker split --answer-prior half --set use_history=true --out results/bench.csv
 py scripts/question_metrics.py results/bench.csv
 
 # head-to-head with LIRICAL, with DNA (needs Java 21 and LIRICAL 2.4.2 in tools/)
 py scripts/dna_h2h.py build       --run compare/dna_leakfree
-py scripts/dna_h2h.py twentygenes --run compare/dna_leakfree
+py scripts/dna_h2h.py twentygenes --run compare/dna_leakfree --answer-prior half
 py scripts/dna_h2h.py lirical     --run compare/dna_leakfree
 py scripts/dna_h2h.py report      --run compare/dna_leakfree
 ```
 - `--set name=value` tries any config value without editing code.
 - `--workers N` sets how many patients run in parallel. Results don't depend on it.
+- `--answer-prior` sets how `leakfree_benchmark.py` and `dna_h2h.py` simulate answers when few published patients inform them. The default is more realistic; `half` reproduces results up to Experiment 27. Don't compare results after questions across the two.
 - Strategies such as `random`, `pheno_only`, `no_age`, `no_pairs` and `static` switch off one part of the model for comparison.
-- **LIRICAL is not part of this repository.** `scripts/lirical/` holds two small Java drivers that call it, so it loads its data once. Exomiser can be compared the same way (`scripts/compare_run.py`), for symptoms only.
+- **LIRICAL is not part of this repository.** `scripts/lirical/` holds small Java drivers that call it, so it loads its data once, and one that annotates variants with its transcript files. Exomiser can be compared the same way (`scripts/compare_run.py`), for symptoms only.
 
 ## Limitations
 
@@ -143,4 +150,4 @@ py scripts/dna_h2h.py report      --run compare/dna_leakfree
 
 ## License and data
 
-The code is under the MIT license ([LICENSE](LICENSE)). The data is not included. The download scripts fetch it from its sources, each under its own terms: HPO, Phenopacket Store, ClinVar, gnomAD, MONDO, Orphanet (CC BY 4.0) and others. LIRICAL and Exomiser are separate programs under their own licenses.
+The code is under the MIT license ([LICENSE](LICENSE)). The data is not included, except the per-gene counts in `twentygenes/gene_rates.json`, which come from 1000 Genomes Project exomes (Zenodo 22967674, CC0). The download scripts fetch the rest from its sources, each under its own terms: HPO, Phenopacket Store, ClinVar, gnomAD, MONDO, Orphanet (CC BY 4.0) and others. LIRICAL and Exomiser are separate programs under their own licenses.

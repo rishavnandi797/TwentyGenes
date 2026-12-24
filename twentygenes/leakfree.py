@@ -161,10 +161,12 @@ class Cohort:
     def __init__(self, cases, kb):
         self.onto = kb.onto
         self.by_disease = defaultdict(list)       # disease -> [(paper, implied present, excluded)]
+        self.records = []                         # the same records, each patient once
         for c in cases:
             if len(c.genes) != 1:
                 continue
             rec = (paper_of(c), frozenset(kb.onto.implied(c.present)), frozenset(c.excluded))
+            self.records.append(rec)
             for d in c.diseases:
                 self.by_disease[d].append(rec)
 
@@ -182,13 +184,18 @@ class Cohort:
                 n += 1
         return y, n, len(records) - y - n
 
-    def answerer(self, diseases, keep_paper, unmentioned_weight=0.5):
+    def answerer(self, diseases, keep_paper, unmentioned_weight=0.5, prior="half"):
         """term -> P(yes) from other patients with the same disease, or None if none inform it.
 
         Unmentioned symptoms count as half an absence (pre-registered): papers rarely list what a
         patient did NOT have, so ignoring them overstates P(yes) and counting them fully understates it.
+        prior: what fills the gap when few patients inform the answer. "general" (the benchmarks' default)
+        adds one patient with the symptom's rate among all published patients. "half" (every result before
+        2026-12-24) adds half a patient who had it with chance 50%: with one other patient, every symptom
+        that patient lacks is still a "yes" 25% of the time.
         """
         records = self.patients(diseases, keep_paper)
+        everyone = [r for r in self.records if keep_paper(r[0])] if prior == "general" else []
         cache = {}
 
         def p_yes(term):
@@ -198,7 +205,11 @@ class Cohort:
                 else:
                     y, n, u = self.counts(records, term)
                     denom = y + n + unmentioned_weight * u
-                    cache[term] = None if denom <= 0 else (y + 0.25) / (denom + 0.5)
+                    if prior == "general" and denom > 0:
+                        a, b, c = self.counts(everyone, term)
+                        cache[term] = (y + a / (a + b + unmentioned_weight * c)) / (denom + 1)
+                    else:
+                        cache[term] = None if denom <= 0 else (y + 0.25) / (denom + 0.5)
             return cache[term]
         return p_yes
 

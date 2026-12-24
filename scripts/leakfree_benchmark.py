@@ -36,7 +36,8 @@ from twentygenes.indicators import (VariantTypes, background as vclass_backgroun
                                  gnomad_counts, load_variant_types)
 from twentygenes.runner import run_case  # noqa: E402
 from twentygenes.simulate import from_case  # noqa: E402
-from run_benchmark import load_all_cases, split_of  # noqa: E402
+from run_benchmark import (add_parents_option, family_run, load_all_cases, load_trios, split_of,  # noqa: E402
+                           split_ranking, with_asker, write_rows)
 
 FRACTIONS = (0.0, 0.25, 0.5, 1.0)
 
@@ -91,6 +92,11 @@ def _init(args):
         _W.update(vtypes=vtypes)
         if cfg.variant_class_weight > 0:
             _W.update(vt=VariantTypes(cases, vtypes, paper_of))
+    if args.exome.startswith("real"):
+        from real_exomes import load_people
+        _W["people"], _W["scores"], _W["rates"] = load_people(args.exome, args.split_people)
+    if args.parents != "none":
+        _W["trios"] = load_trios(args, cfg)
     if args.exome == "gnomad" or cfg.variant_class_bg == "gene":
         counts = gnomad_counts(os.path.join(ROOT, "data", "gnomad.v4.1.constraint_metrics.tsv"))
         _W.update(gene_bg=gene_background(counts),
@@ -132,7 +138,7 @@ def run_patient(task):
         arms["hpo"] = kb.with_annotations(*raw.without_papers([paper]))
         keep = lambda p: p != paper and pool_of(p) == "A"  # noqa: E731
         strategies = ["pheno_only", "pheno_static"]
-    answer_p = cohort.answerer(case.diseases, keep, unmentioned_weight=args.unmentioned_weight)
+    answer_p = cohort.answerer(case.diseases, keep, unmentioned_weight=args.unmentioned_weight, prior=args.answer_prior)
     demo = W["demo"].weigher(case.sex, case.age_years, getattr(case, "deceased", None), keep, cfg)
     n_cohort = len(cohort.patients(case.diseases, keep))
     rows = []
@@ -164,6 +170,21 @@ def run_patient(task):
                 elif args.type_scores:
                     vkw["exome"] = dict(weight={}, types={}, type_scores=True)
             cands = synth_candidates(sim.true_genes, kbp, r, args.n_decoys, args.n_unknown, W["unknown_pool"], **vkw)
+            split_runs, everyone = {}, None
+            if args.exome.startswith("real"):
+                from real_exomes import real_candidates
+                own = W["vtypes"].get(case.case_id, {}), sim.sex, seed + 17
+                scores = W["scores"].get(case.case_id, {})
+                if args.parents != "none":
+                    cands, everyone, split_runs = family_run(sim.true_genes, *own, scores, W, args, cfg)
+                else:
+                    cands = real_candidates(sim.true_genes, *own, W["people"], scores)
+                if cfg.gene_rate_weight > 0 and not split_runs:
+                    rated = W["rates"].apply(cands, cfg)
+                    if cfg.gene_rate_rank_only:
+                        split_runs = split_ranking(rated, cfg)
+                    else:
+                        cands = rated
             mm_rng = np.random.default_rng(seed + 7)
             matchmaker = {}
             # --matchmaker disjoint: never match to a patient whose record also simulates this
@@ -174,17 +195,17 @@ def run_patient(task):
             banned = {paper} | ({p for p, _, _ in cohort.patients(case.diseases, keep)}
                                 if args.matchmaker == "disjoint" else set())
             only_b = args.matchmaker == "split"
-            for call in (cands if args.matchmaker not in ("off", "split_off") else []):
+            for call in ((everyone or cands) if args.matchmaker not in ("off", "split_off") else []):
                 others = [prof for p, prof in W["mm"].get(call.symbol, [])
                           if p not in banned and (not only_b or pool_of(p) == "L")]
                 if others:
                     pick = mm_rng.choice(len(others), size=min(2, len(others)), replace=False)
                     matchmaker[call.symbol] = [others[k] for k in pick]
-            for step in run_case(sim, kb_model, cfg, strat, cands, r, args.n_initial, args.max_q,
-                                 evidence=W["evidence"], matchmaker=matchmaker, demo=demo, vclass_fit=vfit):
-                rows.append(dict(patient=n, case_id=case.case_id, paper=paper, arm=arm, strategy=strat,
-                                 n_cohort=n_cohort, true_annotations_left=left,
-                                 true_disease="|".join(case.diseases), **step))
+            steps = run_case(sim, kb_model, cfg, strat, cands, r, args.n_initial, args.max_q, evidence=W["evidence"],
+                             matchmaker=matchmaker, demo=demo, vclass_fit=vfit, **split_runs)
+            for name, part in with_asker(steps, split_runs):
+                rows += [dict(patient=n, case_id=case.case_id, paper=paper, arm=arm, strategy=strat, n_cohort=n_cohort,
+                              true_annotations_left=left, true_disease="|".join(case.diseases), **name, **s) for s in part]
     return rows
 
 
@@ -204,14 +225,26 @@ def main():
     ap.add_argument("--onset-leakfree", action="store_true",
                     help="also remove the patient's paper from disease ONSET annotations (needed with use_history)")
     ap.add_argument("--max-patients", type=int, default=None, help="only the first N patients of the plan")
+    ap.add_argument("--exclude", nargs="*", default=[],
+                    help="earlier result files whose patients must not be drawn again")
     ap.add_argument("--unmentioned-weight", type=float, default=0.5,
                     help="simulated answers: a symptom another patient's paper didn't mention counts as this "
                          "much of an absence (0.5 pre-registered; 0 = only recorded present/excluded count, "
                          "and a symptom nobody recorded either way is answered 'unknown')")
-    ap.add_argument("--exome", choices=["none", "uniform", "gnomad"], default="none",
+    ap.add_argument("--answer-prior", choices=["half", "general"], default="general",
+                    help="simulated answers when few other patients inform them: one patient with the symptom's rate "
+                         "among all published patients (general), or half a patient with chance 50%% (half: every "
+                         "result logged before 2026-12-24, says yes too often)")
+    ap.add_argument("--exome", choices=["none", "uniform", "gnomad", "real", "real_am"], default="none",
                     help="decoy simulation (Experiment 4): none = as before; uniform = every decoy gets a "
                          "variant type from --decoy-types; gnomad = decoy genes drawn by how many rare variants "
-                         "gnomAD sees in them, with each gene's own variant-type mix")
+                         "gnomAD sees in them, with each gene's own variant-type mix; real = a real "
+                         "person's candidate genes (scripts/real_exomes.py people); real_am = the same with "
+                         "missense variants scored by AlphaMissense")
+    ap.add_argument("--split-people", action="store_true",
+                    help="half of the real people supply only gene background rates (gene_rate_weight), the other half "
+                         "only candidate genes")
+    add_parents_option(ap)
     ap.add_argument("--decoy-types", default="", help="lof,missense,other shares for decoys (default: the "
                     "model's variant_class_bg)")
     ap.add_argument("--type-scores", action="store_true",
@@ -228,6 +261,8 @@ def main():
         k, v = kv.split("=")
         cur = getattr(Config(), k)
         args.overrides[k] = (v.lower() in ("1", "true", "yes")) if isinstance(cur, bool) else type(cur)(v)
+    if args.overrides.get("gene_rate_weight") and not args.split_people:
+        sys.exit("gene_rate_weight needs --exome real or real_am with --split-people")
     if args.seed is None:
         args.seed = 21 if args.experiment == "questions" else 22
     args.strategy_list = [s.strip() for s in args.strategies.split(",") if s.strip()]
@@ -236,9 +271,12 @@ def main():
     kb = Knowledge.load(os.path.join(ROOT, "data", "knowledge.pkl"))
     cases = load_all_cases(kb, os.path.join(ROOT, "data", "knowledge.pkl"), os.path.join(ROOT, "data", "phenopackets"))
     cohort = Cohort(cases, kb)
-    elig = []
+    elig, used = [], set()
+    for path in args.exclude:
+        with open(path, encoding="utf-8") as fh:
+            used |= {r["case_id"] for r in csv.DictReader(fh)}
     for c in cases:
-        if len(c.genes) != 1 or split_of(c) != "dev":
+        if len(c.genes) != 1 or split_of(c) != "dev" or c.case_id in used:
             continue
         p = paper_of(c)
         if args.experiment == "data" and pool_of(p) != "A":
@@ -281,10 +319,7 @@ def main():
                 log.flush()
                 if (k + 1) % 10 == 0:
                     print(f"  {k + 1}/{len(todo)} patients ({time.time() - t0:.0f}s)", flush=True)
-    with open(args.out, "w", newline="", encoding="utf-8") as fh:
-        w = csv.DictWriter(fh, fieldnames=list(dict.fromkeys(k for r in results for k in r)))
-        w.writeheader()
-        w.writerows(results)
+    write_rows(args.out, results)
     os.remove(partial) if os.path.exists(partial) else None
     print(f"wrote {len(results)} rows to {args.out} in {time.time() - t0:.0f}s")
 

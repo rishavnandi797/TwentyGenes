@@ -1,4 +1,5 @@
-"""Extra indicators beyond symptoms: the TYPE of the patient's variant.
+"""Extra indicators beyond symptoms: the TYPE of the patient's variant, and how often healthy people
+carry an equally suspicious variant in the same gene (GeneRates, at the end).
 
 Many genes cause different diseases through different kinds of variant: loss of function
 (nonsense, frameshift, canonical splice, deletions) vs missense (often gain of function or
@@ -12,9 +13,13 @@ from __future__ import annotations
 
 import glob
 import json
+import math
 import os
 import pickle
 import re
+from bisect import bisect_left
+from collections import Counter
+from dataclasses import replace
 
 TYPES = ("lof", "missense", "other")
 _MISSENSE = re.compile(r"p\.\(?[A-Z][a-z]{2}\d+[A-Z][a-z]{2}\)?$")
@@ -134,7 +139,10 @@ class VariantFit:
     def factor(self, disease, vtype, bg) -> float:
         if vtype not in TYPES or self.cfg.variant_class_weight <= 0:
             return 1.0
-        return (self.p_type(disease, vtype) / max(bg[vtype], 1e-6)) ** self.cfg.variant_class_weight
+        if self.cfg.variant_class_boost_only and vtype != "lof":
+            return 1.0
+        f = (self.p_type(disease, vtype) / max(bg[vtype], 1e-6)) ** self.cfg.variant_class_weight
+        return max(1.0, f) if self.cfg.variant_class_boost_only else f
 
     def __call__(self, disease, vtype):   # fixed-background factor (kept for simple use and tests)
         return self.factor(disease, vtype, background(self.cfg))
@@ -175,3 +183,44 @@ class VariantTypes:
                 memo[d] = [(cnt[k] + a * self.mean[k]) / (n + a) for k in range(3)]
             return memo[d][TYPES.index(t)]
         return VariantFit(p_type, cfg, gene_bg)
+
+
+class GeneRates:
+    """Share of healthy people whose own exome has a variant at least this suspicious in a gene."""
+
+    def __init__(self, people):
+        """people: one list of (gene, score, ...) per healthy person, scored like the patient's."""
+        self.n, self.scores = len(people), {}
+        for person in people:
+            for gene, score, *_ in person:
+                self.scores.setdefault(gene, []).append(score)
+        for v in self.scores.values():
+            v.sort()
+
+    def save(self, path):
+        """Counts only: {gene: {score: number of people}}. Scores are rounded up, so a patient's variant still
+        counts as no more suspicious than the same variant in a healthy person."""
+        genes = {g: {str(k): n for k, n in sorted(Counter(math.ceil(s * 1000 - 1e-6) / 1000 for s in v).items())}
+                 for g, v in sorted(self.scores.items())}
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump({"people": self.n, "genes": genes}, fh, separators=(",", ":"))
+
+    @classmethod
+    def load(cls, path):
+        with open(path, encoding="utf-8") as fh:
+            raw = json.load(fh)
+        out = cls([])
+        out.n = raw["people"]
+        out.scores = {g: sorted(float(s) for s, n in c.items() for _ in range(n)) for g, c in raw["genes"].items()}
+        return out
+
+    def rate(self, gene, score) -> float:
+        v = self.scores.get(gene, ())
+        return (len(v) - bisect_left(v, score - 1e-9)) / max(self.n, 1)
+
+    def apply(self, calls, cfg) -> list:
+        """The gene calls with their scores lowered by cfg.gene_rate_weight / gene_rate_eps."""
+        w, eps = cfg.gene_rate_weight, cfg.gene_rate_eps
+        if w <= 0:
+            return calls
+        return [replace(c, score=c.score * (eps / (eps + self.rate(c.symbol, c.score))) ** w) for c in calls]

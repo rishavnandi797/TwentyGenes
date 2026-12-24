@@ -197,6 +197,78 @@ def test_pipeline(db):
     assert fem["GENEX"].zygosity == "het"
 
 
+FAMILY = HEADER.replace("\tP1\n", "\tmum\tkid\tdad\n") + "\n".join(
+    f"{c}\t{p}\t.\t{r}\t{a}\t50\tPASS\t.\tGT:DP:AD\t{m}\t{k}\t{d}" for c, p, r, a, k, m, d in [
+        ("1", 1150, "A", "AT", "0/1:30:15,15", "0/0:30:30,0", "0/0:30:30,0"),       # new
+        ("2", 1150, "A", "AT", "0/1:30:15,15", "0/1:30:15,15", "0/0:30:30,0"),      # from the mother
+        ("3", 1150, "A", "AT", "0/1:30:15,15", "0/1:30:15,15", "0/0:30:30,0"),      # one from each parent
+        ("3", 1160, "A", "AT", "0/1:30:15,15", "0/0:30:30,0", "0/1:30:15,15"),
+        ("4", 1150, "A", "AT", "0/1:30:15,15", "0/1:30:15,15", "0/0:30:30,0"),      # both from the mother
+        ("4", 1160, "A", "AT", "0/1:30:15,15", "0/1:30:15,15", "0/0:30:30,0"),
+        ("5", 1150, "A", "AT", "1/1:30:0,30", "0/1:30:15,15", "1/1:30:0,30"),       # the father has both copies too
+        ("7", 1150, "A", "AT", "0/1:30:15,15", "0/0:3:3,0", "0/0:30:30,0"),         # too few reads in the mother
+        ("8", 1150, "A", "AT", "0/1:30:15,15", "./.:0:0,0", "0/0:30:27,3"),         # no call; a few reads in the father
+        ("X", 3000150, "C", "T", "1:30:0,30", "0/1:30:15,15", "0:30:30,0")]) + "\n"     # a boy's X
+
+
+def test_family(db, tmp):
+    from twentygenes.config import Config
+    from twentygenes.family import ABSENT, UNLISTED, apply_family, family_check
+    cfg = Config()
+
+    def run(status=("healthy", "healthy"), **kw):
+        kw = kw or dict(sample="kid", mother="mum", father="dad", family_file=True)
+        calls, details, warn = analyze_vcf(kw.pop("text", FAMILY), db, sex="MALE", parents=status, **kw)
+        return {c.symbol: c for c in calls}, {c.symbol: c for c in apply_family(calls)}, details, warn
+    alone, fam, details, _ = run()
+    states = {(v.chrom, v.pos): v.parents for v in read_vcf(FAMILY, sample="kid", mother="mum", father="dad")}
+    assert states["1", 1150] == (ABSENT, ABSENT) and states["2", 1150] == (1, ABSENT) and states["5", 1150] == (1, 2)
+    assert states["7", 1150] == (UNLISTED, ABSENT) and states["8", 1150] == (None, UNLISTED)
+    near = lambda x, y: abs(x - y) < 1e-3  # noqa: E731
+    assert near(fam["GENEA"].dom, cfg.parent_new) and near(fam["GENEB"].dom, cfg.parent_inherited)
+    assert fam["GENEB"].rec == 1 and fam["GENEB"].score == alone["GENEB"].score       # a carrier parent fits recessive
+    assert alone["GENEC"].zygosity == alone["GENED"].zygosity == "comphet"
+    assert fam["GENEC"].zygosity == "comphet" and fam["GENEC"].rec == 1
+    assert fam["GENED"].zygosity == "het" and near(fam["GENED"].dom, cfg.parent_inherited)
+    assert fam["GENEE"].zygosity == "hom" and near(fam["GENEE"].rec, cfg.parent_same_genotype)
+    assert near(fam["GENEG"].dom, cfg.parent_new_unsure) and near(fam["GENEN"].dom, cfg.parent_one_lacks)
+    assert fam["GENEX"].zygosity == "hemi" and fam["GENEX"].rec == 1 and near(fam["GENEX"].dom, cfg.parent_inherited)
+    assert any(e["kind"] == "family" and "new in the child" in e["text"] for e in details["GENEA"][0]["evidence"])
+    assert any("healthy mother" in e["text"] for e in details["GENEB"][0]["evidence"])
+    # an affected mother: what she passed on is suspicious, what she lacks is not
+    ill = run(("affected", "healthy"))[1]
+    assert near(ill["GENEB"].dom, cfg.parent_affected) and near(ill["GENEA"].dom, cfg.parent_affected_lacks)
+    assert near(run(("unknown", "unknown"))[1]["GENEB"].dom, 1.0)
+    # without parents nothing changes, and the child is read the same
+    single, same, details, _ = run(text=FAMILY, sample="kid")
+    assert all(c.family is None for c in single.values()) and single == same
+    assert {g: (c.score, c.zygosity) for g, c in single.items()} == {g: (c.score, c.zygosity) for g, c in alone.items()}
+    assert not any(e["kind"] == "family" for rows in details.values() for r in rows for e in r["evidence"])
+    # separate files: "not listed" is weaker than "shown to be absent"
+    rows = [x.split("\t") for x in FAMILY.splitlines() if not x.startswith("#")]
+    own = lambda col: HEADER + "\n".join("\t".join(r[:9] + [r[col]]) for r in rows if "1" in r[col].split(":")[0]) + "\n"  # noqa: E731
+    sep = run(text=own(10), mother=own(9), father=own(11).encode())[1]
+    assert near(sep["GENEA"].dom, cfg.parent_new_unsure) and near(sep["GENEB"].dom, cfg.parent_inherited)
+    assert sep["GENED"].zygosity == "het" and near(run(text=own(10), mother=own(9))[1]["GENEA"].dom, cfg.parent_one_lacks)
+    # files that don't belong together are not used
+    line = lambda i, gt: f"9\t{100 + i}\t.\tA\tC\t50\tPASS\t.\tGT\t{gt}"  # noqa: E731
+    many = lambda n, gt="0/1": HEADER + "\n".join(line(i, gt) for i in range(n)) + "\n"  # noqa: E731
+    from twentygenes.variants import attach_parents
+    kid = read_vcf(many(100))
+    assert family_check(attach_parents(kid, many(95), many(0))) is None
+    assert "don't fit together" in family_check(attach_parents(kid, many(80), many(0)))
+    assert family_check(attach_parents(kid, many(50))) is None                    # one parent: half is normal
+    assert family_check(attach_parents(read_vcf(many(100, "1/1")), many(50)))     # ...but not for two-copy variants
+    warn = run(text=many(100) + "1\t1150\t.\tA\tAT\t50\tPASS\t.\tGT\t0/1\n", mother=many(0), father=many(0))
+    assert "not used" in warn[3][0] and warn[0]["GENEA"].family is None
+    for bad in (dict(mother="kid"), dict(mother="mum", father="mum"), dict(mother="nobody")):
+        try:
+            read_vcf(FAMILY, sample="kid", **bad)
+        except ValueError:
+            continue
+        raise AssertionError(bad)
+
+
 def test_missing_data(tmp):
     db = VariantDB(os.path.join(tmp, "nothing_here"))
     calls, details, warnings = analyze_vcf(VCF, db=db, ancestry="nfe")
@@ -215,6 +287,8 @@ if __name__ == "__main__":
         print("ok  test_region_rules")
         test_pipeline(db)
         print("ok  test_pipeline")
+        test_family(db, tmp)
+        print("ok  test_family")
         test_missing_data(tmp)
         print("ok  test_missing_data")
         if db._con is not None:
